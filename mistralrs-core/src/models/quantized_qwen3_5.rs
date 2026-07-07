@@ -94,6 +94,26 @@ fn experts_moe_forward(w: &QMatMul, xs: &Tensor, indices: &Tensor) -> Result<Ten
     }
 }
 
+// Fused gate+up expert matvec + SiLU gating in one kernel (one input quantize, one launch,
+// shared L2 residency of the quantized input). Falls back to two separate matvecs elsewhere.
+fn gate_up_moe_forward(
+    gate: &QMatMul,
+    up: &QMatMul,
+    xs: &Tensor,
+    indices: &Tensor,
+) -> Result<Tensor> {
+    if xs.device().is_cuda() {
+        if let (QMatMul::QTensor(g), QMatMul::QTensor(u)) = (gate, up) {
+            if g.dtype() == GgmlDType::Iq4Xs && u.dtype() == GgmlDType::Iq4Xs {
+                return gate.indexed_moe_forward_gate_up(up, xs, indices);
+            }
+        }
+    }
+    let gate_out = experts_moe_forward(gate, xs, indices)?;
+    let up_out = experts_moe_forward(up, xs, indices)?;
+    crate::ops::mul_and_act(&gate_out, &up_out, crate::layers::Activation::Silu)
+}
+
 struct SparseMoe {
     gate: QMatMul,
     gate_experts: QMatMul,
@@ -131,9 +151,7 @@ impl SparseMoe {
         let num_tokens = xs_flat.dim(0)?;
         let routed = {
             let xs = xs_flat.reshape((num_tokens, 1, hidden))?;
-            let gate = experts_moe_forward(&self.gate_experts, &xs, &indices)?;
-            let up = experts_moe_forward(&self.up_experts, &xs, &indices)?;
-            let activated = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
+            let activated = gate_up_moe_forward(&self.gate_experts, &self.up_experts, &xs, &indices)?;
             experts_moe_forward(&self.down_experts, &activated, &indices)?
         };
         let routed = routed
