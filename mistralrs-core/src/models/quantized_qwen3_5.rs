@@ -379,12 +379,16 @@ fn gguf_matmul_dense_if_iquant(
     device: &Device,
     dtype: DType,
 ) -> Result<Arc<dyn QuantMethod>> {
-    if matches!(q.dtype(), GgmlDType::Iq4Xs | GgmlDType::Iq3S) {
+    // Set to true to force-dequantize i-quant weights to F16 (fallback if the plain
+    // i-quant CUDA matmul kernels are unavailable). Normally the kernels handle them.
+    const FORCE_DEQUANT_IQUANT: bool = false;
+    if FORCE_DEQUANT_IQUANT && matches!(q.dtype(), GgmlDType::Iq4Xs | GgmlDType::Iq3S) {
         let w = q.dequantize(device)?.to_dtype(dtype)?;
         Ok(Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
             candle_nn::Linear::new(w, None),
         ))?))
     } else {
+        let _ = (device, dtype);
         gguf_matmul(q)
     }
 }

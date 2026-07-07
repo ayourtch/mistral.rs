@@ -902,6 +902,17 @@ extern "C" {
         b_size: i32,
         stream: *mut c_void,
     );
+    pub fn launch_mmvq_gguf_iq4_xs_bf16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
 
     pub fn launch_mmvq_gguf_q4_0_f32_plain(
         vx: *const c_void,
@@ -1013,6 +1024,17 @@ extern "C" {
         b_size: i32,
         stream: *mut c_void,
     );
+    pub fn launch_mmvq_gguf_iq4_xs_f32_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
 
     pub fn launch_mmvq_gguf_q4_0_f16_plain(
         vx: *const c_void,
@@ -1114,6 +1136,17 @@ extern "C" {
         stream: *mut c_void,
     );
     pub fn launch_mmvq_gguf_q6_k_f16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmvq_gguf_iq4_xs_f16_plain(
         vx: *const c_void,
         vy: *const c_void,
         dst: *mut c_void,
@@ -1641,6 +1674,43 @@ extern "C" {
         smpbo: i64,
         warp_size: i32,
         type_dst: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_gguf_iq4_xs(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        type_dst: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_gguf_iq4_xs_moe(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        num_experts: i64,
+        ncols_max: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
         stream: *mut c_void,
     );
     pub fn launch_mmq_gguf_q5_k(
