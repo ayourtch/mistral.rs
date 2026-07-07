@@ -1,0 +1,584 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use candle_core::{DType, Device, Result, Tensor, D};
+use candle_nn::{Embedding, Module};
+use mistralrs_quant::{GgufMatMul, QuantMethod, QuantMethodConfig, QuantizedConfig};
+
+use crate::attention::{AttentionMask, SdpaParams};
+use crate::device_map::{DeviceMappedMask, DeviceMapper};
+use crate::gdn::{
+    GatedDeltaNet, GdnConfig, GdnDims, GdnInputProjection, GdnLayerCache, RmsNormGated,
+};
+use crate::gguf::Content;
+use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, RotaryEmbedding, Sdpa};
+use crate::layers_masker::PastKvLenCache;
+use crate::paged_attention::AttentionImplementation;
+use crate::pipeline::{extract_logits, EitherCache, KvCache, NormalCache, RecurrentBatchKind};
+use crate::utils::gguf_metadata::ContentMetadata;
+use crate::utils::model_config as ModelConfig;
+use crate::utils::progress::{new_multi_progress, NiceProgressBar};
+
+const DEFAULT_MAX_SEQ_LEN: u32 = 4096;
+
+// Qwen3.5 dense hybrid (gated-delta-net linear attention + periodic full attention).
+// GGUF `general.architecture` == "qwen35". Reuses the shared GDN backend (see `crate::gdn`).
+
+// GdnConfig-implementing view over the extracted GGUF hyperparameters.
+struct GdnCfg {
+    hidden_size: usize,
+    rms_norm_eps: f64,
+    conv_kernel: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    no_quant: Option<QuantizedConfig>,
+}
+
+impl GdnConfig for GdnCfg {
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+    fn rms_norm_eps(&self) -> f64 {
+        self.rms_norm_eps
+    }
+    fn linear_conv_kernel_dim(&self) -> usize {
+        self.conv_kernel
+    }
+    fn linear_key_head_dim(&self) -> usize {
+        self.key_head_dim
+    }
+    fn linear_value_head_dim(&self) -> usize {
+        self.value_head_dim
+    }
+    fn linear_num_key_heads(&self) -> usize {
+        self.num_key_heads
+    }
+    fn linear_num_value_heads(&self) -> usize {
+        self.num_value_heads
+    }
+    fn quantization_config(&self) -> &Option<QuantizedConfig> {
+        &self.no_quant
+    }
+}
+
+struct Mlp {
+    gate: Arc<dyn QuantMethod>,
+    up: Arc<dyn QuantMethod>,
+    down: Arc<dyn QuantMethod>,
+}
+
+impl Mlp {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let gate = self.gate.forward(xs)?;
+        let up = self.up.forward(xs)?;
+        let y = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
+        self.down.forward(&y)
+    }
+}
+
+struct FullAttn {
+    wq: Arc<dyn QuantMethod>,
+    wk: Arc<dyn QuantMethod>,
+    wv: Arc<dyn QuantMethod>,
+    wo: Arc<dyn QuantMethod>,
+    q_norm: QRmsNorm,
+    k_norm: QRmsNorm,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    rotary: Arc<RotaryEmbedding>,
+    sdpa_params: SdpaParams,
+    dtype: DType,
+}
+
+impl FullAttn {
+    fn forward(
+        &self,
+        x: &Tensor,
+        mask: &AttentionMask,
+        start_offsets: &[usize],
+        kv_cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+
+        // wq outputs q and gate interleaved per head: [.., n_head, head_dim * 2].
+        let q_gate = self.wq.forward(x)?;
+        let k = self.wk.forward(x)?;
+        let v = self.wv.forward(x)?;
+
+        let q_gate = q_gate.reshape((b_sz, seq_len, self.n_head, self.head_dim * 2))?;
+        let q = q_gate.narrow(D::Minus1, 0, self.head_dim)?;
+        let gate = q_gate.narrow(D::Minus1, self.head_dim, self.head_dim)?;
+        let gate = gate.reshape((b_sz, seq_len, self.n_head * self.head_dim))?;
+
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let v = v
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+
+        let positions = crate::pipeline::text_positions_tensor(start_offsets, seq_len, q.device())?;
+        let (q, k) = self.rotary.forward_qk_norm(
+            &q,
+            &k,
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            self.q_norm.eps(),
+            self.k_norm.eps(),
+            &positions,
+        )?;
+
+        let (q, k, v) = (
+            q.to_dtype(self.dtype)?,
+            k.to_dtype(self.dtype)?,
+            v.to_dtype(self.dtype)?,
+        );
+
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let y = Sdpa.run_attention(&q, &k, &v, mask, None, &self.sdpa_params)?;
+
+        let y = if mask.is_custom() {
+            y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
+        } else {
+            y.reshape((b_sz, seq_len, ()))?
+        };
+
+        // Output gate: y * sigmoid(gate).
+        let gate = candle_nn::ops::sigmoid(&gate.to_dtype(y.dtype())?)?;
+        let y = y.broadcast_mul(&gate)?;
+
+        self.wo.forward(&y.to_dtype(x.dtype())?)
+    }
+}
+
+enum Mixer {
+    Full(FullAttn),
+    Linear(GatedDeltaNet),
+}
+
+struct DecoderLayer {
+    input_norm: QRmsNorm,
+    post_norm: QRmsNorm,
+    mixer: Mixer,
+    mlp: Mlp,
+}
+
+pub struct ModelWeights {
+    tok_embeddings: Embedding,
+    layers: Vec<DecoderLayer>,
+    norm: QRmsNorm,
+    output: Arc<dyn QuantMethod>,
+    pub device: Device,
+    pub cache: EitherCache,
+    // One recurrent (conv + state) cache per linear-attention layer; `None` for full-attention layers.
+    gdn_caches: Vec<Option<Mutex<GdnLayerCache>>>,
+    pub max_seq_len: usize,
+    mapper: Option<Box<dyn DeviceMapper + Send + Sync>>,
+    dtype: DType,
+}
+
+pub(crate) struct PropsGGUF {
+    pub head_count: usize,
+    pub head_count_kv: usize,
+    pub block_count: usize,
+    pub embedding_length: usize,
+    pub feed_forward_length: usize,
+    pub rms_norm_eps: f32,
+    pub max_seq_len: usize,
+    pub rope_freq_base: f32,
+    pub key_length: usize,
+    pub value_length: usize,
+    pub rope_dim: usize,
+    pub full_attention_interval: usize,
+    pub ssm_conv_kernel: usize,
+    pub ssm_state_size: usize,
+    pub ssm_group_count: usize,
+    pub ssm_time_step_rank: usize,
+    pub ssm_inner_size: usize,
+}
+
+fn verify_arch(
+    metadata: &HashMap<String, candle_core::quantized::gguf_file::Value>,
+) -> Result<String> {
+    use crate::utils::gguf_metadata::TryValueInto;
+    let actual_arch: String = metadata
+        .get("general.architecture")
+        .cloned()
+        .try_value_into()?;
+    if actual_arch != "qwen35" {
+        candle_core::bail!("Expected `qwen35` architecture, got `{actual_arch}`.");
+    }
+    Ok(actual_arch)
+}
+
+impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
+    type Error = anyhow::Error;
+
+    fn try_from(c: ContentMetadata) -> std::result::Result<Self, Self::Error> {
+        let required = [
+            "attention.head_count",
+            "attention.head_count_kv",
+            "block_count",
+            "embedding_length",
+            "feed_forward_length",
+            "attention.layer_norm_rms_epsilon",
+            "ssm.conv_kernel",
+            "ssm.state_size",
+            "ssm.group_count",
+            "ssm.time_step_rank",
+            "ssm.inner_size",
+        ];
+        c.has_required_keys(&required)?;
+
+        let embed_len = c.get_value::<u32>("embedding_length")? as usize;
+        let head_count = c.get_value::<u32>("attention.head_count")? as usize;
+
+        let props = Self {
+            head_count,
+            head_count_kv: c.get_value::<u32>("attention.head_count_kv")? as usize,
+            block_count: c.get_value::<u32>("block_count")? as usize,
+            embedding_length: embed_len,
+            feed_forward_length: c.get_value::<u32>("feed_forward_length")? as usize,
+            rms_norm_eps: c.get_value("attention.layer_norm_rms_epsilon")?,
+            max_seq_len: c
+                .get_value::<u64>("context_length")
+                .ok()
+                .unwrap_or(DEFAULT_MAX_SEQ_LEN as u64) as usize,
+            rope_freq_base: c.get_value("rope.freq_base").ok().unwrap_or(10_000_f32),
+            key_length: c
+                .get_value::<u32>("attention.key_length")
+                .ok()
+                .map(|x| x as usize)
+                .unwrap_or(embed_len / head_count),
+            value_length: c
+                .get_value::<u32>("attention.value_length")
+                .ok()
+                .map(|x| x as usize)
+                .unwrap_or(embed_len / head_count),
+            rope_dim: c
+                .get_value::<u32>("rope.dimension_count")
+                .ok()
+                .map(|x| x as usize)
+                .unwrap_or(embed_len / head_count),
+            full_attention_interval: c
+                .get_value::<u32>("full_attention_interval")
+                .ok()
+                .map(|x| x as usize)
+                .unwrap_or(4),
+            ssm_conv_kernel: c.get_value::<u32>("ssm.conv_kernel")? as usize,
+            ssm_state_size: c.get_value::<u32>("ssm.state_size")? as usize,
+            ssm_group_count: c.get_value::<u32>("ssm.group_count")? as usize,
+            ssm_time_step_rank: c.get_value::<u32>("ssm.time_step_rank")? as usize,
+            ssm_inner_size: c.get_value::<u32>("ssm.inner_size")? as usize,
+        };
+
+        Ok(props)
+    }
+}
+
+fn gguf_matmul(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod>> {
+    Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
+        q_weight: Arc::new(q),
+        b: None,
+    })?))
+}
+
+impl ModelConfig::FromGGUF for ModelWeights {
+    fn from_gguf<R: std::io::Seek + std::io::Read>(
+        mut ct: Content<'_, R>,
+        device: &Device,
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+    ) -> Result<Self> {
+        if !matches!(attention_mechanism, AttentionImplementation::Eager) {
+            candle_core::bail!(
+                "Qwen3.5 (qwen35) GGUF requires eager attention; rerun with `--paged-attn off`."
+            );
+        }
+
+        let meta = ct.get_metadata();
+        let actual_arch = verify_arch(meta)?;
+        let metadata = ContentMetadata {
+            path_prefix: &actual_arch,
+            metadata: meta,
+        };
+        let props = PropsGGUF::try_from(metadata).or_else(|err| candle_core::bail!("{err}"))?;
+
+        let PropsGGUF {
+            head_count,
+            head_count_kv,
+            block_count,
+            embedding_length,
+            feed_forward_length: _,
+            rms_norm_eps,
+            max_seq_len,
+            rope_freq_base,
+            key_length,
+            value_length,
+            rope_dim,
+            full_attention_interval,
+            ssm_conv_kernel,
+            ssm_state_size,
+            ssm_group_count,
+            ssm_time_step_rank,
+            ssm_inner_size,
+        } = props;
+
+        if key_length != value_length {
+            candle_core::bail!(
+                "Expected key_length == value_length, got {key_length} != {value_length}"
+            );
+        }
+        let head_dim = key_length;
+
+        let gdn_cfg = GdnCfg {
+            hidden_size: embedding_length,
+            rms_norm_eps: rms_norm_eps as f64,
+            conv_kernel: ssm_conv_kernel,
+            key_head_dim: ssm_state_size,
+            value_head_dim: ssm_inner_size / ssm_time_step_rank,
+            num_key_heads: ssm_group_count,
+            num_value_heads: ssm_time_step_rank,
+            no_quant: None,
+        };
+        let dims = GdnDims::new(&gdn_cfg);
+
+        let tok_embeddings = ct.tensor("token_embd.weight", device)?;
+        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        let norm = QRmsNorm::new(ct.tensor("output_norm.weight", device)?, rms_norm_eps)?;
+        let output = if ct.has_tensor("output.weight") {
+            ct.tensor("output.weight", device)?
+        } else {
+            ct.tensor("token_embd.weight", device)?
+        };
+
+        // Layer `i` is full attention iff (i + 1) % full_attention_interval == 0.
+        let is_full = |i: usize| (i + 1) % full_attention_interval == 0;
+
+        let mut ropes = HashMap::new();
+        for layer_idx in 0..block_count {
+            if is_full(layer_idx) {
+                let device = mapper.device_for(layer_idx, false).unwrap_or(device);
+                ropes.entry(device.location()).or_insert_with(|| {
+                    Arc::new(
+                        RotaryEmbedding::new_partial(
+                            rope_freq_base,
+                            rope_dim,
+                            max_seq_len,
+                            device,
+                            true,
+                            DType::F32,
+                        )
+                        .expect("Failed to create RoPE"),
+                    )
+                });
+            }
+        }
+
+        let mut layers = Vec::with_capacity(block_count);
+        let mut gdn_caches: Vec<Option<Mutex<GdnLayerCache>>> = Vec::with_capacity(block_count);
+
+        for layer_idx in NiceProgressBar::<_, 'b'>(
+            0..block_count,
+            "Loading repeating layers",
+            &new_multi_progress(),
+        ) {
+            let prefix = format!("blk.{layer_idx}");
+            let device = mapper.device_for(layer_idx, false).unwrap_or(device);
+
+            let input_norm = QRmsNorm::new(
+                ct.tensor(&format!("{prefix}.attn_norm.weight"), device)?,
+                rms_norm_eps,
+            )?;
+            let post_norm = QRmsNorm::new(
+                ct.tensor(&format!("{prefix}.post_attention_norm.weight"), device)?,
+                rms_norm_eps,
+            )?;
+
+            let mlp = Mlp {
+                gate: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_gate.weight"), device)?)?,
+                up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up.weight"), device)?)?,
+                down: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_down.weight"), device)?)?,
+            };
+
+            let (mixer, gdn_cache) = if is_full(layer_idx) {
+                let rotary = ropes
+                    .get(&device.location())
+                    .expect("No RoPE for device location!")
+                    .clone();
+                let attn = FullAttn {
+                    wq: gguf_matmul(ct.tensor(&format!("{prefix}.attn_q.weight"), device)?)?,
+                    wk: gguf_matmul(ct.tensor(&format!("{prefix}.attn_k.weight"), device)?)?,
+                    wv: gguf_matmul(ct.tensor(&format!("{prefix}.attn_v.weight"), device)?)?,
+                    wo: gguf_matmul(ct.tensor(&format!("{prefix}.attn_output.weight"), device)?)?,
+                    q_norm: QRmsNorm::new(
+                        ct.tensor(&format!("{prefix}.attn_q_norm.weight"), device)?,
+                        rms_norm_eps,
+                    )?,
+                    k_norm: QRmsNorm::new(
+                        ct.tensor(&format!("{prefix}.attn_k_norm.weight"), device)?,
+                        rms_norm_eps,
+                    )?,
+                    n_head: head_count,
+                    n_kv_head: head_count_kv,
+                    head_dim,
+                    rotary,
+                    sdpa_params: SdpaParams {
+                        n_kv_groups: head_count / head_count_kv,
+                        softcap: None,
+                        softmax_scale: 1.0 / (head_dim as f32).sqrt(),
+                        sliding_window: None,
+                        sinks: None,
+                    },
+                    dtype,
+                };
+                (Mixer::Full(attn), None)
+            } else {
+                let input_proj = GdnInputProjection::Split {
+                    in_proj_qkv: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.attn_qkv.weight"), device)?,
+                    )?,
+                    in_proj_z: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.attn_gate.weight"), device)?,
+                    )?,
+                    in_proj_b: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.ssm_beta.weight"), device)?,
+                    )?,
+                    in_proj_a: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.ssm_alpha.weight"), device)?,
+                    )?,
+                };
+
+                let conv1d_weight = ct
+                    .tensor(&format!("{prefix}.ssm_conv1d.weight"), device)?
+                    .dequantize(device)?
+                    .reshape((dims.conv_dim, 1, dims.conv_kernel_size))?;
+                let dt_bias = ct
+                    .tensor(&format!("{prefix}.ssm_dt.bias"), device)?
+                    .dequantize(device)?;
+                // GGUF stores `ssm_a` as -exp(A_log); the GDN backend wants raw A_log.
+                let a_log = ct
+                    .tensor(&format!("{prefix}.ssm_a"), device)?
+                    .dequantize(device)?
+                    .neg()?
+                    .log()?;
+                let ssm_norm = ct
+                    .tensor(&format!("{prefix}.ssm_norm.weight"), device)?
+                    .dequantize(device)?;
+                let norm = RmsNormGated::from_weight(ssm_norm, rms_norm_eps as f64);
+                let out_proj =
+                    gguf_matmul(ct.tensor(&format!("{prefix}.ssm_out.weight"), device)?)?;
+
+                let gdn = GatedDeltaNet::from_parts(
+                    input_proj,
+                    conv1d_weight,
+                    dt_bias,
+                    a_log,
+                    norm,
+                    out_proj,
+                    dims,
+                );
+                let cache = GdnLayerCache::new(&gdn_cfg, dtype, device)?;
+                (Mixer::Linear(gdn), Some(Mutex::new(cache)))
+            };
+
+            layers.push(DecoderLayer {
+                input_norm,
+                post_norm,
+                mixer,
+                mlp,
+            });
+            gdn_caches.push(gdn_cache);
+        }
+
+        Ok(Self {
+            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            layers,
+            norm,
+            output: gguf_matmul(output)?,
+            device: device.clone(),
+            cache: EitherCache::Normal(NormalCache::new(block_count, max_seq_len)),
+            gdn_caches,
+            max_seq_len,
+            mapper: Some(mapper),
+            dtype,
+        })
+    }
+}
+
+impl ModelWeights {
+    pub fn forward(
+        &self,
+        input_ids: &Tensor,
+        start_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<Tensor> {
+        let (b_sz, _) = input_ids.dims2()?;
+        if b_sz != 1 {
+            candle_core::bail!(
+                "Qwen3.5 (qwen35) GGUF currently supports batch size 1; got {b_sz}. Run a single sequence at a time."
+            );
+        }
+
+        // Fresh sequence: reset recurrent (conv + state) caches so prefill starts from zero state.
+        if start_offsets.iter().all(|&o| o == 0) {
+            for cache in self.gdn_caches.iter().flatten() {
+                cache.lock().unwrap().reset()?;
+            }
+        }
+
+        let mut layer_in = self.tok_embeddings.forward(input_ids)?;
+        let cache = &mut self.cache.normal().0;
+        let mask = CausalMasker.make_causal_mask(
+            input_ids,
+            cache as &dyn PastKvLenCache,
+            self.dtype,
+            &CausalMaskConfig::default(),
+        )?;
+        let mask = if let Some(ref mapper) = self.mapper {
+            DeviceMappedMask::new(mask, &**mapper)?
+        } else {
+            DeviceMappedMask::from_single(mask)
+        };
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(ref mapper) = self.mapper {
+                layer_in = mapper.map(layer_in, i)?;
+            }
+            let residual = &layer_in;
+            let x = layer.input_norm.forward(&layer_in)?;
+            let x = match &layer.mixer {
+                Mixer::Full(attn) => {
+                    attn.forward(&x, &mask.get(x.device()), start_offsets, &mut cache[i])?
+                }
+                Mixer::Linear(gdn) => {
+                    let mut gdn_cache = self.gdn_caches[i]
+                        .as_ref()
+                        .expect("linear layer must have a recurrent cache")
+                        .lock()
+                        .unwrap();
+                    gdn.forward(&x, &mut gdn_cache, batch_kind)?
+                }
+            };
+            let x = (x + residual)?;
+
+            let residual = &x;
+            let normed = layer.post_norm.forward(&x)?;
+            let ffn = layer.mlp.forward(&normed)?;
+            layer_in = (ffn + residual)?;
+        }
+
+        let x = layer_in.to_device(&self.device)?;
+        let x = self.norm.forward(&x)?;
+        let x = extract_logits(&x, context_lens)?;
+        self.output.forward(&x.contiguous()?)
+    }
+}

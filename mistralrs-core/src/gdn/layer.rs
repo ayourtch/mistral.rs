@@ -56,6 +56,27 @@ impl GatedDeltaNet {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        input_proj: GdnInputProjection,
+        conv1d_weight: Tensor,
+        dt_bias: Tensor,
+        a_log: Tensor,
+        norm: RmsNormGated,
+        out_proj: Arc<dyn QuantMethod>,
+        dims: GdnDims,
+    ) -> Self {
+        Self {
+            input_proj,
+            conv1d_weight,
+            dt_bias,
+            a_log,
+            norm,
+            out_proj,
+            dims,
+        }
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,

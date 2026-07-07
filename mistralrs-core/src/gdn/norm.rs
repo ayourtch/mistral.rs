@@ -20,6 +20,10 @@ impl RmsNormGated {
         Ok(Self { weight, eps })
     }
 
+    pub fn from_weight(weight: Tensor, eps: f64) -> Self {
+        Self { weight, eps }
+    }
+
     pub fn forward(&self, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if x.device().is_cuda()
