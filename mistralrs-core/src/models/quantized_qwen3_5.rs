@@ -668,10 +668,14 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 // Keep the GDN aux tensors in F32: the CUDA gating/conv/norm kernels cast them to
                 // F32 internally anyway, and rounding A_log (the recurrent decay gate) to 16-bit
                 // compounds badly through the delta-net recurrence (garbled output).
+                // Pre-store in the model dtype: causal_conv1d casts the weight to the (bf16) input
+                // dtype on every decode step, so doing it once at load removes a per-layer cast
+                // kernel with identical numerics (the conv already runs in bf16).
                 let conv1d_weight = ct
                     .tensor(&format!("{prefix}.ssm_conv1d.weight"), device)?
                     .dequantize(device)?
-                    .reshape((dims.conv_dim, 1, dims.conv_kernel_size))?;
+                    .reshape((dims.conv_dim, 1, dims.conv_kernel_size))?
+                    .to_dtype(dtype)?;
                 let dt_bias = ct
                     .tensor(&format!("{prefix}.ssm_dt.bias"), device)?
                     .dequantize(device)?;

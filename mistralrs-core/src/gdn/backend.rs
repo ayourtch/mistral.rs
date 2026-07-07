@@ -706,13 +706,15 @@ fn causal_conv1d_update(
     dims: &GdnDims,
     cache: &mut GdnLayerCache,
 ) -> Result<Tensor> {
-    let (_, seq_len, _) = x.dims3()?;
+    let (b_sz, seq_len, conv_dim) = x.dims3()?;
 
     if x.device().is_cpu() {
         return causal_conv1d_update_cpu(x, conv1d_weight, dims, cache);
     }
 
-    let x_t = x.transpose(1, 2)?.contiguous()?;
+    // Decode is single-token, so [b,1,c] -> [b,c,1] is a contiguous reshape (same memory), not a
+    // real transpose: a plain `transpose(1,2).contiguous()` copies here for nothing.
+    let x_t = x.contiguous()?.reshape((b_sz, conv_dim, seq_len))?;
 
     #[cfg(feature = "cuda")]
     if x_t.device().is_cuda() {
@@ -729,7 +731,9 @@ fn causal_conv1d_update(
             true,
         )?;
         cache.conv_state = new_conv_state;
-        return output.transpose(1, 2);
+        // [b,c,1] -> [b,1,c] contiguous reshape (single-token), avoids a non-contiguous view that
+        // would force a copy downstream.
+        return output.reshape((b_sz, seq_len, conv_dim));
     }
 
     #[cfg(feature = "metal")]
