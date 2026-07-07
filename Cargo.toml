@@ -217,3 +217,10 @@ debug = true
 [profile.dev]
 debug = true
 opt-level = 3
+
+# Local candle fork carrying IQ4_XS / IQ3_S GGUF quant support (rev 27f20fe + i-quant patch).
+[patch."https://github.com/huggingface/candle.git"]
+candle-core = { path = "../candle-iq/candle-core" }
+candle-nn = { path = "../candle-iq/candle-nn" }
+candle-flash-attn-v3 = { path = "../candle-iq/candle-flash-attn-v3" }
+candle-metal-kernels = { path = "../candle-iq/candle-metal-kernels" }

@@ -888,6 +888,55 @@ __device__ void indexed_moe_forward(const void *__restrict__ all_weights,
   }
 }
 
+// ===== IQ4_XS (i-quant) =====
+#define QR4_XS 2
+#define QI4_XS (QK_K / (4 * QR4_XS))
+#define VDR_IQ4_XS_Q8_1_MMVQ 4
+typedef struct {
+  half d;
+  uint16_t scales_h;
+  uint8_t scales_l[QK_K / 64];
+  uint8_t qs[QK_K / 2];
+} block_iq4_xs;
+static const __device__ int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static __device__ __forceinline__ int get_int_b4(const void *x, const int &i32) {
+  return ((const int *)x)[i32];
+}
+static __device__ __forceinline__ int2 get_int_from_table_16(const int &q4,
+                                                             const int8_t *table) {
+  const int q0_32 = (q4 >> 0) & 0x0F0F0F0F;
+  const int8_t *q0_8 = (const int8_t *)&q0_32;
+  const char4 val0_8 = make_char4(table[q0_8[0]], table[q0_8[1]], table[q0_8[2]],
+                                  table[q0_8[3]]);
+  const int q1_32 = (q4 >> 4) & 0x0F0F0F0F;
+  const int8_t *q1_8 = (const int8_t *)&q1_32;
+  const char4 val1_8 = make_char4(table[q1_8[0]], table[q1_8[1]], table[q1_8[2]],
+                                  table[q1_8[3]]);
+  return make_int2(*((const int *)&val0_8), *((const int *)&val1_8));
+}
+// Ported from ggml vec_dot_iq4_xs_q8_1 (mmvq, kbx folded to 0).
+static __device__ __forceinline__ float
+vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
+                    const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
+  const block_iq4_xs *bq4 = (const block_iq4_xs *)vbq;
+  int sumi = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+    const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+    const int u0 = get_int_b4(bq8_1[iqs / 4].qs, j + 0);
+    const int u1 = get_int_b4(bq8_1[iqs / 4].qs, j + 4);
+    sumi = ggml_cuda_dp4a(v.x, u0, sumi);
+    sumi = ggml_cuda_dp4a(v.y, u1, sumi);
+  }
+  const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) |
+                 (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+  sumi *= ls - 32;
+  const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
+  return d * sumi;
+}
+
 // Kernel instantiations - Q quants
 extern "C" __global__ void indexed_moe_forward_q4_0_q8_1(
     const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
@@ -978,6 +1027,17 @@ extern "C" __global__ void indexed_moe_forward_q4k_q8_1(
                                          k_padded, input_dim1);
 }
 
+extern "C" __global__ void indexed_moe_forward_iq4xs_q8_1(
+    const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
+    const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
+    const int n, const int k, const int batch, const int topk,
+    const int k_padded, const int input_dim1) {
+  indexed_moe_forward<QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                      vec_dot_iq4_xs_q8_1>(all_weights, all_inputs, indices,
+                                           all_outputs, n, k, batch, topk,
+                                           k_padded, input_dim1);
+}
+
 extern "C" __global__ void indexed_moe_forward_q5k_q8_1(
     const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
     const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
@@ -1054,6 +1114,18 @@ extern "C" void launch_indexed_moe_forward_q4k_q8_1(
   dim3 block(WARP_SIZE, 4, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q4k_q8_1<<<grid, block, 0, cuda_stream>>>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" void launch_indexed_moe_forward_iq4xs_q8_1(
+    const void *all_weights, const void *all_inputs,
+    const unsigned int *indices, float *all_outputs, int n, int k, int batch,
+    int topk, int k_padded, int input_dim1, void *stream) {
+  dim3 grid(n, batch, topk);
+  dim3 block(WARP_SIZE, 4, 1);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+  indexed_moe_forward_iq4xs_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
       k_padded, input_dim1);
 }

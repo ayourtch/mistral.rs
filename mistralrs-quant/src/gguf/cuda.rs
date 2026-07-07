@@ -374,6 +374,21 @@ fn indexed_moe_forward_fused_q8_1_input(
                     stream,
                 );
             }
+            GgmlDType::Iq4Xs => {
+                ffi::launch_indexed_moe_forward_iq4xs_q8_1(
+                    weights_ptr,
+                    inputs_ptr as *const std::ffi::c_void,
+                    indices_ptr as *const u32,
+                    outputs_ptr as *mut f32,
+                    n_i32,
+                    k_i32,
+                    batch_i32,
+                    topk_i32,
+                    k_padded_i32,
+                    input_dim1_i32,
+                    stream,
+                );
+            }
             GgmlDType::Q5K => {
                 ffi::launch_indexed_moe_forward_q5k_q8_1(
                     weights_ptr,

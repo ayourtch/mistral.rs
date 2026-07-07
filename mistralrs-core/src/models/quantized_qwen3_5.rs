@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::{Embedding, Module};
-use mistralrs_quant::{GgufMatMul, QuantMethod, QuantMethodConfig, QuantizedConfig};
+use candle_core::quantized::GgmlDType;
+use mistralrs_quant::{
+    GgufMatMul, QuantMethod, QuantMethodConfig, QuantizedConfig, UnquantLinear,
+};
 
 use crate::attention::{AttentionMask, SdpaParams};
 use crate::device_map::{DeviceMappedMask, DeviceMapper};
@@ -368,6 +371,24 @@ fn gguf_matmul(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod
     })?))
 }
 
+// i-quant (IQ4_XS/IQ3_S) tensors have no plain (non-MoE) CUDA matmul kernel, so dequantize
+// them to `dtype` at load and run as a dense linear. Used for the small GDN attn_qkv/attn_gate
+// projections; the (large) MoE experts stay quantized via the indexed-moe kernel.
+fn gguf_matmul_dense_if_iquant(
+    q: candle_core::quantized::QTensor,
+    device: &Device,
+    dtype: DType,
+) -> Result<Arc<dyn QuantMethod>> {
+    if matches!(q.dtype(), GgmlDType::Iq4Xs | GgmlDType::Iq3S) {
+        let w = q.dequantize(device)?.to_dtype(dtype)?;
+        Ok(Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+            candle_nn::Linear::new(w, None),
+        ))?))
+    } else {
+        gguf_matmul(q)
+    }
+}
+
 impl ModelConfig::FromGGUF for ModelWeights {
     fn from_gguf<R: std::io::Seek + std::io::Read>(
         mut ct: Content<'_, R>,
@@ -483,13 +504,22 @@ impl ModelConfig::FromGGUF for ModelWeights {
 
             let ffn = if let Some(num_experts_per_tok) = expert_used_count {
                 // qwen35moe: fused routed experts + a gated shared expert (every layer).
+                // Shared expert / FFN run on the F32 residual stream.
                 let shared = Mlp {
-                    gate: gguf_matmul(
+                    gate: gguf_matmul_dense_if_iquant(
                         ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), device)?,
+                        device,
+                        DType::F32,
                     )?,
-                    up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), device)?)?,
-                    down: gguf_matmul(
+                    up: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    down: gguf_matmul_dense_if_iquant(
                         ct.tensor(&format!("{prefix}.ffn_down_shexp.weight"), device)?,
+                        device,
+                        DType::F32,
                     )?,
                 };
                 let shared_gate = ct
@@ -514,9 +544,21 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 })
             } else {
                 Ffn::Dense(Mlp {
-                    gate: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_gate.weight"), device)?)?,
-                    up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up.weight"), device)?)?,
-                    down: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_down.weight"), device)?)?,
+                    gate: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.ffn_gate.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    up: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.ffn_up.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    down: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.ffn_down.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
                 })
             };
 
@@ -525,11 +567,28 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     .get(&device.location())
                     .expect("No RoPE for device location!")
                     .clone();
+                // Full attention runs on the F32 residual stream.
                 let attn = FullAttn {
-                    wq: gguf_matmul(ct.tensor(&format!("{prefix}.attn_q.weight"), device)?)?,
-                    wk: gguf_matmul(ct.tensor(&format!("{prefix}.attn_k.weight"), device)?)?,
-                    wv: gguf_matmul(ct.tensor(&format!("{prefix}.attn_v.weight"), device)?)?,
-                    wo: gguf_matmul(ct.tensor(&format!("{prefix}.attn_output.weight"), device)?)?,
+                    wq: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.attn_q.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    wk: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.attn_k.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    wv: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.attn_v.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
+                    wo: gguf_matmul_dense_if_iquant(
+                        ct.tensor(&format!("{prefix}.attn_output.weight"), device)?,
+                        device,
+                        DType::F32,
+                    )?,
                     q_norm: QRmsNorm::new(
                         ct.tensor(&format!("{prefix}.attn_q_norm.weight"), device)?,
                         rms_norm_eps,
@@ -554,11 +613,15 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 (Mixer::Full(attn), None)
             } else {
                 let input_proj = GdnInputProjection::Split {
-                    in_proj_qkv: gguf_matmul(
+                    in_proj_qkv: gguf_matmul_dense_if_iquant(
                         ct.tensor(&format!("{prefix}.attn_qkv.weight"), device)?,
+                        device,
+                        dtype,
                     )?,
-                    in_proj_z: gguf_matmul(
+                    in_proj_z: gguf_matmul_dense_if_iquant(
                         ct.tensor(&format!("{prefix}.attn_gate.weight"), device)?,
+                        device,
+                        dtype,
                     )?,
                     in_proj_b: gguf_matmul(
                         ct.tensor(&format!("{prefix}.ssm_beta.weight"), device)?,
@@ -588,8 +651,12 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     .tensor(&format!("{prefix}.ssm_norm.weight"), device)?
                     .dequantize(device)?;
                 let norm = RmsNormGated::from_weight(ssm_norm, rms_norm_eps as f64);
-                let out_proj =
-                    gguf_matmul(ct.tensor(&format!("{prefix}.ssm_out.weight"), device)?)?;
+                // ssm_out consumes the bf16 GDN output.
+                let out_proj = gguf_matmul_dense_if_iquant(
+                    ct.tensor(&format!("{prefix}.ssm_out.weight"), device)?,
+                    device,
+                    dtype,
+                )?;
 
                 let gdn = GatedDeltaNet::from_parts(
                     input_proj,
@@ -617,7 +684,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
             layers,
             norm,
-            output: gguf_matmul(output)?,
+            output: gguf_matmul_dense_if_iquant(output, device, DType::F32)?,
             device: device.clone(),
             cache: EitherCache::Normal(NormalCache::new(block_count, max_seq_len)),
             gdn_caches,

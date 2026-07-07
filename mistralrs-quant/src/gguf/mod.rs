@@ -45,6 +45,8 @@ fn ggml_dtype_to_uqff_code(dtype: GgmlDType) -> u32 {
         GgmlDType::Q5K => 13,
         GgmlDType::Q6K => 14,
         GgmlDType::Q8K => 15,
+        GgmlDType::Iq3S => 21,
+        GgmlDType::Iq4Xs => 23,
         GgmlDType::BF16 => 30,
     }
 }
@@ -65,6 +67,8 @@ fn ggml_dtype_from_uqff_code(dtype: u32) -> Result<GgmlDType> {
         13 => Ok(GgmlDType::Q5K),
         14 => Ok(GgmlDType::Q6K),
         15 => Ok(GgmlDType::Q8K),
+        21 => Ok(GgmlDType::Iq3S),
+        23 => Ok(GgmlDType::Iq4Xs),
         30 => Ok(GgmlDType::BF16),
         _ => candle_core::bail!("unknown dtype for quantized weight tensor {dtype}"),
     }
