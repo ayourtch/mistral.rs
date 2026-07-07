@@ -60,6 +60,9 @@ pub struct GdnProjection {
     pub z: Tensor,
     pub b: Tensor,
     pub a: Tensor,
+    // Split projections produce a single [b,s,conv_dim] qkv tensor; keep it so `conv_input` can
+    // return it directly instead of narrowing q/k/v and cat-ing them back (a redundant copy).
+    conv_input_raw: Option<Tensor>,
 }
 
 impl GdnProjection {
@@ -89,6 +92,7 @@ impl GdnProjection {
         let a = mixed_ba.narrow(D::Minus1, dims.v_per_group, dims.v_per_group)?;
 
         Ok(Self {
+            conv_input_raw: None,
             q,
             k,
             v: v.reshape((batch_size, seq_len, dims.num_v_heads, dims.head_v_dim))?,
@@ -118,10 +122,14 @@ impl GdnProjection {
             z: mixed_z.reshape((batch_size, seq_len, dims.num_v_heads, dims.head_v_dim))?,
             b: mixed_b.reshape((batch_size, seq_len, dims.num_v_heads))?,
             a: mixed_a.reshape((batch_size, seq_len, dims.num_v_heads))?,
+            conv_input_raw: Some(mixed_qkv),
         })
     }
 
     pub fn conv_input(&self, dims: &GdnDims, batch_size: usize, seq_len: usize) -> Result<Tensor> {
+        if let Some(raw) = &self.conv_input_raw {
+            return raw.reshape((batch_size, seq_len, dims.conv_dim));
+        }
         let q = self.q.reshape((batch_size, seq_len, dims.key_dim))?;
         let k = self.k.reshape((batch_size, seq_len, dims.key_dim))?;
         let v = self.v.reshape((batch_size, seq_len, dims.value_dim))?;
