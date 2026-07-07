@@ -332,7 +332,8 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
             GGUFArchitecture::Qwen2
             | GGUFArchitecture::Qwen3
             | GGUFArchitecture::Qwen3MoE
-            | GGUFArchitecture::Qwen35 => {
+            | GGUFArchitecture::Qwen35
+            | GGUFArchitecture::Qwen35MoE => {
                 let token_embd = tensor_info_size_in_bytes!(
                     self.model.tensor_info("token_embd.weight")?,
                     DType::F32
@@ -648,7 +649,7 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
                     + ffn_gate
             }
 
-            GGUFArchitecture::Qwen35 => {
+            GGUFArchitecture::Qwen35 | GGUFArchitecture::Qwen35MoE => {
                 // blk.0 is a linear-attention (GDN) layer; used as a uniform per-layer estimate.
                 let norms = tensor_info_size_in_bytes!(
                     self.model.tensor_info("blk.0.attn_norm.weight")?,
@@ -666,13 +667,24 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
                     .tensor_info("blk.0.ssm_beta.weight")?)
                     + tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ssm_alpha.weight")?)
                     + tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ssm_out.weight")?);
-                let ffn_gate =
-                    tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ffn_gate.weight")?);
-                let ffn_up =
-                    tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ffn_up.weight")?);
-                let ffn_down =
-                    tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ffn_down.weight")?);
-                norms + attn_qkv + attn_gate + ssm + ffn_gate + ffn_up + ffn_down
+                let ffn = if matches!(self.arch, GGUFArchitecture::Qwen35MoE) {
+                    tensor_info_size_in_bytes!(self
+                        .model
+                        .tensor_info("blk.0.ffn_gate_exps.weight")?)
+                        + tensor_info_size_in_bytes!(self
+                            .model
+                            .tensor_info("blk.0.ffn_up_exps.weight")?)
+                        + tensor_info_size_in_bytes!(self
+                            .model
+                            .tensor_info("blk.0.ffn_down_exps.weight")?)
+                } else {
+                    tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ffn_gate.weight")?)
+                        + tensor_info_size_in_bytes!(self.model.tensor_info("blk.0.ffn_up.weight")?)
+                        + tensor_info_size_in_bytes!(self
+                            .model
+                            .tensor_info("blk.0.ffn_down.weight")?)
+                };
+                norms + attn_qkv + attn_gate + ssm + ffn
             }
             _ => unimplemented!(),
         };

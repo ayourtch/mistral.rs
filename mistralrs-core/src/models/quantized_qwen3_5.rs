@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::{Embedding, Module};
 use mistralrs_quant::{GgufMatMul, QuantMethod, QuantMethodConfig, QuantizedConfig};
@@ -77,6 +78,84 @@ impl Mlp {
         let up = self.up.forward(xs)?;
         let y = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
         self.down.forward(&y)
+    }
+}
+
+// candle's QTensor::indexed_moe_forward is CUDA-only; other devices dequantize-and-gather.
+fn experts_moe_forward(w: &QMatMul, xs: &Tensor, indices: &Tensor) -> Result<Tensor> {
+    if xs.device().is_cuda() {
+        w.indexed_moe_forward(xs, indices)
+    } else {
+        mistralrs_quant::cpu_indexed_moe_forward(w, xs, indices)
+    }
+}
+
+struct SparseMoe {
+    gate: QMatMul,
+    gate_experts: QMatMul,
+    up_experts: QMatMul,
+    down_experts: QMatMul,
+    num_experts_per_tok: usize,
+    // Shared expert (dense, run for every token) and its sigmoid gate (weight: [hidden]).
+    shared: Mlp,
+    shared_gate: Tensor,
+}
+
+impl SparseMoe {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (batch, seq_len, hidden) = xs.dims3()?;
+        let xs_flat = xs.reshape(((), hidden))?;
+        let out_dtype = xs.dtype();
+
+        let router_logits = self.gate.forward(&xs_flat.to_dtype(DType::F32)?)?;
+        let topk = crate::ops::moe_router_topk(
+            &router_logits,
+            crate::ops::MoeRouterTopKConfig {
+                top_k: self.num_experts_per_tok,
+                score_function: crate::ops::MoeRouterScoreFunction::Softmax,
+                selected_weight: crate::ops::MoeRouterSelectedWeight::Score,
+                renormalize: true,
+                norm_min: 0.0,
+                output_scale: 1.0,
+                logit_clip: None,
+            },
+            None,
+            None,
+        )?;
+        let (scores, indices) = (topk.values, topk.indices);
+
+        let num_tokens = xs_flat.dim(0)?;
+        let routed = {
+            let xs = xs_flat.reshape((num_tokens, 1, hidden))?;
+            let gate = experts_moe_forward(&self.gate_experts, &xs, &indices)?;
+            let up = experts_moe_forward(&self.up_experts, &xs, &indices)?;
+            let activated = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
+            experts_moe_forward(&self.down_experts, &activated, &indices)?
+        };
+        let routed = routed
+            .broadcast_mul(&scores.unsqueeze(D::Minus1)?)?
+            .sum(D::Minus2)?
+            .reshape((batch, seq_len, hidden))?
+            .to_dtype(out_dtype)?;
+
+        let shared_out = self.shared.forward(xs)?;
+        let shared_logit = xs_flat.matmul(&self.shared_gate.reshape((hidden, 1))?)?;
+        let shared_gate = candle_nn::ops::sigmoid(&shared_logit)?.reshape((batch, seq_len, 1))?;
+        routed + shared_out.broadcast_mul(&shared_gate)?
+    }
+}
+
+enum Ffn {
+    Dense(Mlp),
+    Moe(SparseMoe),
+}
+
+impl Ffn {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(m) => m.forward(xs),
+            Self::Moe(m) => m.forward(xs),
+        }
     }
 }
 
@@ -166,7 +245,7 @@ struct DecoderLayer {
     input_norm: QRmsNorm,
     post_norm: QRmsNorm,
     mixer: Mixer,
-    mlp: Mlp,
+    ffn: Ffn,
 }
 
 pub struct ModelWeights {
@@ -201,6 +280,8 @@ pub(crate) struct PropsGGUF {
     pub ssm_group_count: usize,
     pub ssm_time_step_rank: usize,
     pub ssm_inner_size: usize,
+    // Present for `qwen35moe` only; `None` for the dense `qwen35`.
+    pub expert_used_count: Option<usize>,
 }
 
 fn verify_arch(
@@ -211,8 +292,8 @@ fn verify_arch(
         .get("general.architecture")
         .cloned()
         .try_value_into()?;
-    if actual_arch != "qwen35" {
-        candle_core::bail!("Expected `qwen35` architecture, got `{actual_arch}`.");
+    if actual_arch != "qwen35" && actual_arch != "qwen35moe" {
+        candle_core::bail!("Expected `qwen35`/`qwen35moe` architecture, got `{actual_arch}`.");
     }
     Ok(actual_arch)
 }
@@ -276,6 +357,7 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             ssm_group_count: c.get_value::<u32>("ssm.group_count")? as usize,
             ssm_time_step_rank: c.get_value::<u32>("ssm.time_step_rank")? as usize,
             ssm_inner_size: c.get_value::<u32>("ssm.inner_size")? as usize,
+            expert_used_count: c.get_value::<u32>("expert_used_count").ok().map(|x| x as usize),
         };
 
         Ok(props)
@@ -329,6 +411,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             ssm_group_count,
             ssm_time_step_rank,
             ssm_inner_size,
+            expert_used_count,
         } = props;
 
         if key_length != value_length {
@@ -402,10 +485,43 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 rms_norm_eps,
             )?;
 
-            let mlp = Mlp {
-                gate: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_gate.weight"), device)?)?,
-                up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up.weight"), device)?)?,
-                down: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_down.weight"), device)?)?,
+            let ffn = if let Some(num_experts_per_tok) = expert_used_count {
+                // qwen35moe: fused routed experts + a gated shared expert (every layer).
+                let shared = Mlp {
+                    gate: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), device)?,
+                    )?,
+                    up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), device)?)?,
+                    down: gguf_matmul(
+                        ct.tensor(&format!("{prefix}.ffn_down_shexp.weight"), device)?,
+                    )?,
+                };
+                let shared_gate = ct
+                    .tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), device)?
+                    .dequantize(device)?;
+                Ffn::Moe(SparseMoe {
+                    gate: QMatMul::from_qtensor(
+                        ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), device)?,
+                    )?,
+                    gate_experts: QMatMul::from_qtensor(
+                        ct.tensor(&format!("{prefix}.ffn_gate_exps.weight"), device)?,
+                    )?,
+                    up_experts: QMatMul::from_qtensor(
+                        ct.tensor(&format!("{prefix}.ffn_up_exps.weight"), device)?,
+                    )?,
+                    down_experts: QMatMul::from_qtensor(
+                        ct.tensor(&format!("{prefix}.ffn_down_exps.weight"), device)?,
+                    )?,
+                    num_experts_per_tok,
+                    shared,
+                    shared_gate,
+                })
+            } else {
+                Ffn::Dense(Mlp {
+                    gate: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_gate.weight"), device)?)?,
+                    up: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_up.weight"), device)?)?,
+                    down: gguf_matmul(ct.tensor(&format!("{prefix}.ffn_down.weight"), device)?)?,
+                })
             };
 
             let (mixer, gdn_cache) = if is_full(layer_idx) {
@@ -496,7 +612,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 input_norm,
                 post_norm,
                 mixer,
-                mlp,
+                ffn,
             });
             gdn_caches.push(gdn_cache);
         }
@@ -579,8 +695,8 @@ impl ModelWeights {
 
             let residual = &x;
             let normed = layer.post_norm.forward(&x)?;
-            let ffn = layer.mlp.forward(&normed)?;
-            layer_in = (ffn + residual)?;
+            let ffn_out = layer.ffn.forward(&normed)?;
+            layer_in = (ffn_out + residual)?;
         }
 
         let x = layer_in.to_device(&self.device)?;
