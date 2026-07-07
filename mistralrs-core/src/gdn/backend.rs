@@ -222,14 +222,10 @@ pub fn apply_recurrence_from_convolved(
     let k = k.reshape((batch_size, seq_len, dims.num_k_heads, dims.head_k_dim))?;
     let v = v.reshape((batch_size, seq_len, dims.num_v_heads, dims.head_v_dim))?;
     let (q, k) = if dims.v_per_group > 1 {
-        let q = q
-            .unsqueeze(3)?
-            .repeat((1, 1, 1, dims.v_per_group, 1))?
-            .reshape((batch_size, seq_len, dims.num_v_heads, dims.head_k_dim))?;
-        let k = k
-            .unsqueeze(3)?
-            .repeat((1, 1, 1, dims.v_per_group, 1))?
-            .reshape((batch_size, seq_len, dims.num_v_heads, dims.head_k_dim))?;
+        // v-head hv pairs with k-head (hv % num_k_heads): tile the head block, matching
+        // llama.cpp's ggml_repeat. (Interleave, hv / v_per_group, is the wrong pairing.)
+        let q = q.repeat((1, 1, dims.v_per_group, 1))?;
+        let k = k.repeat((1, 1, dims.v_per_group, 1))?;
         (q, k)
     } else {
         (q, k)
@@ -289,7 +285,7 @@ fn decode_recurrence_cpu_from_convolved(
         .for_each(|(gate_idx, (state_head, out_head))| {
             let bidx = gate_idx / dims.num_v_heads;
             let hv = gate_idx % dims.num_v_heads;
-            let hk = hv / dims.v_per_group;
+            let hk = hv % dims.num_k_heads;
             let row = bidx * dims.conv_dim;
             let q_base = row + hk * dims.head_k_dim;
             let k_base = row + dims.key_dim + hk * dims.head_k_dim;

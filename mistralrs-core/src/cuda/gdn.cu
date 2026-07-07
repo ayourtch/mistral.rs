@@ -761,7 +761,7 @@ __global__ void gdn_prepare_recurrence_kernel(
     return;
 
   const int v_per_group = num_v_heads / num_k_heads;
-  const int hk = hv / v_per_group;
+  const int hk = hv % num_k_heads;  // v-head hv pairs with k-head hv % num_k_heads (tile, matches ggml_repeat)
   const int key_dim = num_k_heads * head_k_dim;
   const int value_dim = num_v_heads * head_v_dim;
   const int conv_dim = 2 * key_dim + value_dim;
@@ -871,7 +871,7 @@ __global__ void gdn_decode_recurrence_kernel(
     return;
 
   const int v_per_group = num_v_heads / num_k_heads;
-  const int hk = hv / v_per_group;
+  const int hk = hv % num_k_heads;  // v-head hv pairs with k-head hv % num_k_heads (tile, matches ggml_repeat)
   const int key_dim = num_k_heads * BK;
   const int value_dim = num_v_heads * head_v_dim;
   const int conv_dim = 2 * key_dim + value_dim;
@@ -981,7 +981,7 @@ __global__ void gdn_decode_recurrence_kernel_fallback(
     return;
 
   const int v_per_group = num_v_heads / num_k_heads;
-  const int hk = hv / v_per_group;
+  const int hk = hv % num_k_heads;  // v-head hv pairs with k-head hv % num_k_heads (tile, matches ggml_repeat)
   const int key_dim = num_k_heads * head_k_dim;
   const int value_dim = num_v_heads * head_v_dim;
   const int conv_dim = 2 * key_dim + value_dim;
