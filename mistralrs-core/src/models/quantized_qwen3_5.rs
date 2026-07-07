@@ -681,9 +681,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     .dequantize(device)?
                     .neg()?
                     .log()?;
+                // Store ssm_norm in the model dtype so RmsNormGated hits its fused CUDA kernel
+                // (it requires weight.dtype == x.dtype; the GDN stream is bf16). The kernel
+                // computes variance and applies the weight in F32 internally, so this is safe.
                 let ssm_norm = ct
                     .tensor(&format!("{prefix}.ssm_norm.weight"), device)?
-                    .dequantize(device)?;
+                    .dequantize(device)?
+                    .to_dtype(dtype)?;
                 let norm = RmsNormGated::from_weight(ssm_norm, rms_norm_eps as f64);
                 // ssm_out consumes the bf16 GDN output.
                 let out_proj = gguf_matmul_dense_if_iquant(
