@@ -130,15 +130,13 @@ impl SparseMoe {
 
         let num_tokens = xs_flat.dim(0)?;
         let routed = {
-            // candle's indexed-MoE (IQ4_XS) kernel takes F32 activations only.
-            let xs = xs_flat.reshape((num_tokens, 1, hidden))?.to_dtype(DType::F32)?;
+            let xs = xs_flat.reshape((num_tokens, 1, hidden))?;
             let gate = experts_moe_forward(&self.gate_experts, &xs, &indices)?;
             let up = experts_moe_forward(&self.up_experts, &xs, &indices)?;
             let activated = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
             experts_moe_forward(&self.down_experts, &activated, &indices)?
         };
         let routed = routed
-            .to_dtype(DType::F32)?
             .broadcast_mul(&scores.unsqueeze(D::Minus1)?)?
             .sum(D::Minus2)?
             .reshape((batch, seq_len, hidden))?
@@ -202,12 +200,10 @@ impl FullAttn {
         let gate = q_gate.narrow(D::Minus1, self.head_dim, self.head_dim)?;
         let gate = gate.reshape((b_sz, seq_len, self.n_head * self.head_dim))?;
 
-        // Q/K norm + RoPE run F32 (fused kernel needs q/weight/cos same-dtype, RoPE cache is F32).
-        let q = q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
+        let q = q.transpose(1, 2)?.contiguous()?;
         let k = k
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
-            .transpose(1, 2)?
-            .to_dtype(DType::F32)?;
+            .transpose(1, 2)?;
         let v = v
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?;
@@ -483,8 +479,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let dims = GdnDims::new(&gdn_cfg);
 
         let tok_embeddings = ct.tensor("token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings.dequantize(device)?.to_dtype(dtype)?;
-        let norm = QRmsNorm::new_dtype(ct.tensor("output_norm.weight", device)?, rms_norm_eps, dtype)?;
+        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        let norm = QRmsNorm::new(ct.tensor("output_norm.weight", device)?, rms_norm_eps)?;
         let output = if ct.has_tensor("output.weight") {
             ct.tensor("output.weight", device)?
         } else {
@@ -525,15 +521,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
             let prefix = format!("blk.{layer_idx}");
             let device = mapper.device_for(layer_idx, false).unwrap_or(device);
 
-            let input_norm = QRmsNorm::new_dtype(
+            let input_norm = QRmsNorm::new(
                 ct.tensor(&format!("{prefix}.attn_norm.weight"), device)?,
                 rms_norm_eps,
-                dtype,
             )?;
-            let post_norm = QRmsNorm::new_dtype(
+            let post_norm = QRmsNorm::new(
                 ct.tensor(&format!("{prefix}.post_attention_norm.weight"), device)?,
                 rms_norm_eps,
-                dtype,
             )?;
 
             let ffn = if let Some(num_experts_per_tok) = expert_used_count {
@@ -558,8 +552,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 };
                 let shared_gate = ct
                     .tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), device)?
-                    .dequantize(device)?
-                    .to_dtype(dtype)?;
+                    .dequantize(device)?;
                 Ffn::Moe(SparseMoe {
                     gate: QMatMul::from_qtensor(
                         ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), device)?,
@@ -791,8 +784,9 @@ impl ModelWeights {
                 layer_in = mapper.map(layer_in, i)?;
             }
             let residual = &layer_in;
-            // Residual stream + norms run in the model dtype (bf16); only the numerically-sensitive
-            // GDN aux tensors and attention Q/K norm+RoPE stay F32 (see FullAttn / GDN backend).
+            // Residual stream stays F32 (QRmsNorm dequantizes its weight to F32, and candle's
+            // CUDA rms_norm requires x and weight to share a dtype). We drop to the model dtype
+            // only inside the mixers, where the GDN/attention CUDA kernels need f16/bf16.
             let x = layer.input_norm.forward(&layer_in)?;
             let x = match &layer.mixer {
                 Mixer::Full(attn) => attn.forward(
@@ -825,8 +819,6 @@ impl ModelWeights {
         let x = layer_in.to_device(&self.device)?;
         let x = self.norm.forward(&x)?;
         let x = extract_logits(&x, context_lens)?;
-        // F32 logits: argmax/top-k over the ~248K vocab needs full precision (bf16 ties would
-        // flip greedy selection vs the reference).
-        self.output.forward(&x.contiguous()?.to_dtype(DType::F32)?)
+        self.output.forward(&x.contiguous()?)
     }
 }
