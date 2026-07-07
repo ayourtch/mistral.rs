@@ -267,7 +267,6 @@ pub(crate) struct PropsGGUF {
     pub head_count_kv: usize,
     pub block_count: usize,
     pub embedding_length: usize,
-    pub feed_forward_length: usize,
     pub rms_norm_eps: f32,
     pub max_seq_len: usize,
     pub rope_freq_base: f32,
@@ -307,7 +306,6 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             "attention.head_count_kv",
             "block_count",
             "embedding_length",
-            "feed_forward_length",
             "attention.layer_norm_rms_epsilon",
             "ssm.conv_kernel",
             "ssm.state_size",
@@ -325,7 +323,6 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             head_count_kv: c.get_value::<u32>("attention.head_count_kv")? as usize,
             block_count: c.get_value::<u32>("block_count")? as usize,
             embedding_length: embed_len,
-            feed_forward_length: c.get_value::<u32>("feed_forward_length")? as usize,
             rms_norm_eps: c.get_value("attention.layer_norm_rms_epsilon")?,
             max_seq_len: c
                 .get_value::<u64>("context_length")
@@ -398,7 +395,6 @@ impl ModelConfig::FromGGUF for ModelWeights {
             head_count_kv,
             block_count,
             embedding_length,
-            feed_forward_length: _,
             rms_norm_eps,
             max_seq_len,
             rope_freq_base,
