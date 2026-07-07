@@ -456,6 +456,9 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     )?,
                 };
 
+                // Keep the GDN aux tensors in F32: the CUDA gating/conv/norm kernels cast them to
+                // F32 internally anyway, and rounding A_log (the recurrent decay gate) to 16-bit
+                // compounds badly through the delta-net recurrence (garbled output).
                 let conv1d_weight = ct
                     .tensor(&format!("{prefix}.ssm_conv1d.weight"), device)?
                     .dequantize(device)?
@@ -554,6 +557,9 @@ impl ModelWeights {
                 layer_in = mapper.map(layer_in, i)?;
             }
             let residual = &layer_in;
+            // Residual stream stays F32 (QRmsNorm dequantizes its weight to F32, and candle's
+            // CUDA rms_norm requires x and weight to share a dtype). We drop to the model dtype
+            // only inside the mixers, where the GDN/attention CUDA kernels need f16/bf16.
             let x = layer.input_norm.forward(&layer_in)?;
             let x = match &layer.mixer {
                 Mixer::Full(attn) => {
@@ -565,7 +571,8 @@ impl ModelWeights {
                         .expect("linear layer must have a recurrent cache")
                         .lock()
                         .unwrap();
-                    gdn.forward(&x, &mut gdn_cache, batch_kind)?
+                    gdn.forward(&x.to_dtype(self.dtype)?, &mut gdn_cache, batch_kind)?
+                        .to_dtype(x.dtype())?
                 }
             };
             let x = (x + residual)?;
