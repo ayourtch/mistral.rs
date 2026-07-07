@@ -19,7 +19,8 @@ use crate::gdn::{
 use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, RotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
-use crate::paged_attention::AttentionImplementation;
+use crate::paged_attention::{AttentionImplementation, PagedAttention};
+use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache, KvCache, NormalCache, RecurrentBatchKind};
 use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
@@ -175,6 +176,7 @@ struct FullAttn {
     rotary: Arc<RotaryEmbedding>,
     sdpa_params: SdpaParams,
     dtype: DType,
+    paged_attn: Option<PagedAttention>,
 }
 
 impl FullAttn {
@@ -184,6 +186,7 @@ impl FullAttn {
         mask: &AttentionMask,
         start_offsets: &[usize],
         kv_cache: &mut KvCache,
+        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _) = x.dims3()?;
 
@@ -222,8 +225,26 @@ impl FullAttn {
             v.to_dtype(self.dtype)?,
         );
 
-        let (k, v) = kv_cache.append(&k, &v)?;
-        let y = Sdpa.run_attention(&q, &k, &v, mask, None, &self.sdpa_params)?;
+        let y = match &self.paged_attn {
+            Some(paged_attn) => {
+                let ((key_cache, value_cache), input_metadata) = metadata.unwrap();
+                paged_attn.forward(
+                    &q,
+                    &k,
+                    &v,
+                    mask,
+                    Some(key_cache),
+                    Some(value_cache),
+                    input_metadata,
+                    &self.sdpa_params,
+                    None,
+                )?
+            }
+            None => {
+                let (k, v) = kv_cache.append(&k, &v)?;
+                Sdpa.run_attention(&q, &k, &v, mask, None, &self.sdpa_params)?
+            }
+        };
 
         let y = if mask.is_custom() {
             y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
@@ -401,12 +422,6 @@ impl ModelConfig::FromGGUF for ModelWeights {
         attention_mechanism: AttentionImplementation,
         dtype: DType,
     ) -> Result<Self> {
-        if !matches!(attention_mechanism, AttentionImplementation::Eager) {
-            candle_core::bail!(
-                "Qwen3.5 (qwen35) GGUF requires eager attention; rerun with `--paged-attn off`."
-            );
-        }
-
         let meta = ct.get_metadata();
         let actual_arch = verify_arch(meta)?;
         let metadata = ContentMetadata {
@@ -613,6 +628,12 @@ impl ModelConfig::FromGGUF for ModelWeights {
                         sinks: None,
                     },
                     dtype,
+                    paged_attn: match &attention_mechanism {
+                        AttentionImplementation::Eager => None,
+                        AttentionImplementation::PagedAttention => {
+                            Some(PagedAttention::new(head_dim, device, None)?)
+                        }
+                    },
                 };
                 (Mixer::Full(attn), None)
             } else {
@@ -706,6 +727,7 @@ impl ModelWeights {
         start_offsets: &[usize],
         context_lens: Vec<(usize, usize)>,
         batch_kind: RecurrentBatchKind,
+        paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let (b_sz, _) = input_ids.dims2()?;
         if b_sz != 1 {
@@ -725,10 +747,23 @@ impl ModelWeights {
         let cache = &mut self.cache.normal().0;
         let mask = CausalMasker.make_causal_mask(
             input_ids,
-            cache as &dyn PastKvLenCache,
+            paged_attn_meta
+                .as_ref()
+                .map(|(_, _)| &start_offsets as &dyn PastKvLenCache)
+                .unwrap_or(cache as &dyn PastKvLenCache),
             self.dtype,
             &CausalMaskConfig::default(),
         )?;
+        // PagedAttention prompt chunking: no mask past the first chunk.
+        let mask = if paged_attn_meta
+            .as_ref()
+            .map(|(_, meta)| meta.is_first_prompt_chunk)
+            .unwrap_or(true)
+        {
+            mask
+        } else {
+            AttentionMask::None
+        };
         let mask = if let Some(ref mapper) = self.mapper {
             DeviceMappedMask::new(mask, &**mapper)?
         } else {
@@ -745,9 +780,15 @@ impl ModelWeights {
             // only inside the mixers, where the GDN/attention CUDA kernels need f16/bf16.
             let x = layer.input_norm.forward(&layer_in)?;
             let x = match &layer.mixer {
-                Mixer::Full(attn) => {
-                    attn.forward(&x, &mask.get(x.device()), start_offsets, &mut cache[i])?
-                }
+                Mixer::Full(attn) => attn.forward(
+                    &x,
+                    &mask.get(x.device()),
+                    start_offsets,
+                    &mut cache[i],
+                    paged_attn_meta
+                        .as_ref()
+                        .map(|(kv_cache, meta)| (kv_cache[i].clone(), *meta)),
+                )?,
                 Mixer::Linear(gdn) => {
                     let mut gdn_cache = self.gdn_caches[i]
                         .as_ref()

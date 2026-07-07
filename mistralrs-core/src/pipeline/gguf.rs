@@ -820,9 +820,13 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen3(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Qwen35(ref model) => {
-                model.forward(&input_ids, &seqlen_offsets, context_lens, recurrent_batch_kind)?
-            }
+            Model::Qwen35(ref model) => model.forward(
+                &input_ids,
+                &seqlen_offsets,
+                context_lens,
+                recurrent_batch_kind,
+                paged_attn_meta,
+            )?,
             Model::Qwen3MoE(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
