@@ -539,6 +539,16 @@ impl QRmsNorm {
         })
     }
 
+    // Dequantize the norm weight to `dtype` so the norm can run on a matching-dtype activation
+    // stream (candle's CUDA rms_norm requires x and weight to share a dtype).
+    pub fn new_dtype(scale: QTensor, eps: f32, dtype: DType) -> Result<Self> {
+        let scale = scale.dequantize(&scale.device())?.to_dtype(dtype)?;
+        Ok(Self {
+            eps: eps as f64,
+            weight: scale,
+        })
+    }
+
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
