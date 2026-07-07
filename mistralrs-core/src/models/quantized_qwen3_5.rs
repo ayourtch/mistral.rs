@@ -208,7 +208,16 @@ impl FullAttn {
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?;
 
-        let positions = crate::pipeline::text_positions_tensor(start_offsets, seq_len, q.device())?;
+        // Prefer the paged metadata's rope positions: under CUDA-graph capture these come from a
+        // stable pre-allocated buffer refreshed between replays, avoiding a per-step H2D sync.
+        let positions = match metadata
+            .as_ref()
+            .and_then(|(_, m)| m.rope_positions.as_ref())
+            .and_then(|map| map.get(&q.device().location()))
+        {
+            Some(p) => p.clone(),
+            None => crate::pipeline::text_positions_tensor(start_offsets, seq_len, q.device())?,
+        };
         let (q, k) = self.rotary.forward_qk_norm(
             &q,
             &k,

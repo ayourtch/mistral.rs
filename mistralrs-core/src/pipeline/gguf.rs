@@ -62,6 +62,18 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+#[cfg(feature = "cuda")]
+use crate::pipeline::cuda_graph::{
+    capture_cuda_decode_graph, cuda_decode_graphs_enabled, prepare_cuda_graph_memory_pool,
+    CudaDecodeGraphCaptureCtx, CudaDecodeGraphKey, CudaDecodeGraphState,
+};
+#[cfg(feature = "cuda")]
+use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
+#[cfg(feature = "cuda")]
+use crate::pipeline::RecurrentBatchKind;
+#[cfg(feature = "cuda")]
+use std::sync::Mutex as StdMutex;
+
 enum Model {
     Llama(QLlama),
     Phi2(QPhi),
@@ -85,6 +97,8 @@ pub struct GGUFPipeline {
     metadata: Arc<GeneralMetadata>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
+    #[cfg(feature = "cuda")]
+    cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
 }
 
 /// Loader for a GGUF model.
@@ -625,6 +639,8 @@ impl Loader for GGUFLoader {
             }),
             generation_defaults,
             mapper: pipeline_mapper,
+            #[cfg(feature = "cuda")]
+            cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
         })))
     }
 
@@ -736,6 +752,13 @@ impl MetadataMixin for GGUFPipeline {
             *get_mut_arcmutex!(s.non_granular_index) = 0;
         }
     }
+    fn cleanup_cuda_graphs(&self) {
+        #[cfg(feature = "cuda")]
+        self.cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned")
+            .clear();
+    }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
         self.metadata.clone()
     }
@@ -744,6 +767,118 @@ impl MetadataMixin for GGUFPipeline {
     }
     fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
         Some(&*self.mapper)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl GGUFPipeline {
+    // Capture/replay a CUDA decode graph for the Qwen3.5 hybrid model. The GDN recurrent state
+    // (conv + recurrent) is updated in place at stable device addresses by the decode kernels, so
+    // the captured graph advances it correctly across replays. Prefill reassigns those buffers, so
+    // callers must clear the graph cache on each new prefill (see forward_inputs).
+    #[allow(clippy::too_many_arguments)]
+    fn try_cuda_decode_graph_forward(
+        &self,
+        model: &QQwen35,
+        input_ids: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: &[(usize, usize)],
+        paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+    ) -> candle_core::Result<Option<Tensor>> {
+        if !cuda_decode_graphs_enabled() {
+            return Ok(None);
+        }
+        let Some((kv_cache, metadata)) = paged_attn_meta else {
+            return Ok(None);
+        };
+        if metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            return Ok(None);
+        }
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1
+            || batch != 1
+            || seqlen_offsets.len() != batch
+            || context_lens.len() != batch
+            || !input_ids.device().is_cuda()
+        {
+            return Ok(None);
+        }
+        let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            return Ok(None);
+        };
+        let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?;
+
+        let mut state = self
+            .cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned");
+        if state.disabled() {
+            return Ok(None);
+        }
+        if let Some(logits) = state.replay(&key, input_ids, metadata, seqlen_offsets)? {
+            return Ok(Some(logits));
+        }
+
+        let Device::Cuda(cuda_device) = input_ids.device() else {
+            return Ok(None);
+        };
+        prepare_cuda_graph_memory_pool(&cuda_device.cuda_stream())?;
+        let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
+
+        // Warmup executes eagerly (advances the recurrent state once, gives the real logits).
+        let warmup_logits = model.forward(
+            input_ids,
+            seqlen_offsets,
+            context_lens.to_vec(),
+            RecurrentBatchKind::Decode,
+            Some((kv_cache.clone(), metadata)),
+        )?;
+        input_ids.device().synchronize()?;
+
+        // Capture only records the kernels (no execution), so the state is not advanced again.
+        let entry = capture_cuda_decode_graph(
+            CudaDecodeGraphCaptureCtx {
+                key,
+                input_ids,
+                seqlen_offsets,
+                block_size: cache_config.block_size,
+                kv_cache: kv_cache.as_slice(),
+                metadata,
+                model_metadata: self.metadata.model_metadata.as_deref(),
+                warmup_logits: &warmup_logits,
+                retained_tensors: Vec::new(),
+            },
+            |graph_input_ids, graph_metadata| {
+                model.forward(
+                    graph_input_ids,
+                    seqlen_offsets,
+                    context_lens.to_vec(),
+                    RecurrentBatchKind::Decode,
+                    Some((kv_cache.clone(), graph_metadata)),
+                )
+            },
+        )?;
+        state.insert(entry);
+        Ok(Some(warmup_logits))
+    }
+
+    fn disable_cuda_decode_graph(&self, err: &candle_core::Error) {
+        let mut state = self
+            .cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned");
+        if !state.disabled() {
+            warn!("CUDA decode graphs disabled after capture/replay error: {err}");
+        }
+        state.disable();
+    }
+
+    // Prefill reassigns the GDN recurrent buffers, invalidating any captured decode graph.
+    fn clear_cuda_decode_graph(&self) {
+        self.cuda_decode_graph
+            .lock()
+            .expect("CUDA graph mutex poisoned")
+            .clear();
     }
 }
 
@@ -779,6 +914,35 @@ impl Pipeline for GGUFPipeline {
             }
             (None, None) => None,
         };
+
+        #[cfg(feature = "cuda")]
+        if !return_raw_logits {
+            if let Model::Qwen35(ref model) = self.model {
+                let q_len = input_ids.dims2().map(|(_, q)| q).unwrap_or(0);
+                let is_first_chunk = paged_attn_meta
+                    .as_ref()
+                    .map(|(_, m)| m.is_first_prompt_chunk)
+                    .unwrap_or(true);
+                if q_len != 1 || is_first_chunk {
+                    self.clear_cuda_decode_graph();
+                } else {
+                    match self.try_cuda_decode_graph_forward(
+                        model,
+                        &input_ids,
+                        &seqlen_offsets,
+                        &context_lens,
+                        paged_attn_meta.as_ref().map(|(kv, m)| (kv.clone(), *m)),
+                    ) {
+                        Ok(Some(logits)) => {
+                            return Ok(ForwardInputsResult::CausalGeneration { logits })
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.disable_cuda_decode_graph(&err),
+                    }
+                }
+            }
+        }
+
         let logits = match self.model {
             Model::Llama(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
