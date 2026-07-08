@@ -686,14 +686,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 // Keep the GDN aux tensors in F32: the CUDA gating/conv/norm kernels cast them to
                 // F32 internally anyway, and rounding A_log (the recurrent decay gate) to 16-bit
                 // compounds badly through the delta-net recurrence (garbled output).
-                // Pre-store in the model dtype: causal_conv1d casts the weight to the (bf16) input
-                // dtype on every decode step, so doing it once at load removes a per-layer cast
-                // kernel with identical numerics (the conv already runs in bf16).
+                // GDN runs F32-native, so store the conv weight in F32 to match the F32 conv kernel
+                // (no per-step weight cast).
                 let conv1d_weight = ct
                     .tensor(&format!("{prefix}.ssm_conv1d.weight"), device)?
                     .dequantize(device)?
                     .reshape((dims.conv_dim, 1, dims.conv_kernel_size))?
-                    .to_dtype(dtype)?;
+                    .to_dtype(DType::F32)?;
                 let dt_bias = ct
                     .tensor(&format!("{prefix}.ssm_dt.bias"), device)?
                     .dequantize(device)?;
@@ -703,19 +702,18 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     .dequantize(device)?
                     .neg()?
                     .log()?;
-                // Store ssm_norm in the model dtype so RmsNormGated hits its fused CUDA kernel
-                // (it requires weight.dtype == x.dtype; the GDN stream is bf16). The kernel
-                // computes variance and applies the weight in F32 internally, so this is safe.
+                // Store ssm_norm in F32 so RmsNormGated hits its fused CUDA kernel (needs
+                // weight.dtype == x.dtype; the GDN stream is now F32).
                 let ssm_norm = ct
                     .tensor(&format!("{prefix}.ssm_norm.weight"), device)?
                     .dequantize(device)?
-                    .to_dtype(dtype)?;
+                    .to_dtype(DType::F32)?;
                 let norm = RmsNormGated::from_weight(ssm_norm, rms_norm_eps as f64);
-                // ssm_out consumes the bf16 GDN output.
+                // ssm_out consumes the F32 GDN output.
                 let out_proj = gguf_matmul_dense_if_iquant(
                     ct.tensor(&format!("{prefix}.ssm_out.weight"), device)?,
                     device,
-                    dtype,
+                    DType::F32,
                 )?;
 
                 let gdn = GatedDeltaNet::from_parts(
@@ -727,7 +725,9 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     out_proj,
                     dims,
                 );
-                let cache = GdnLayerCache::new(&gdn_cfg, dtype, device)?;
+                // GDN now runs F32-native (kernels have f32 arms), so the conv/recurrent state
+                // caches are F32 to avoid per-step bf16<->f32 casts around the recurrence.
+                let cache = GdnLayerCache::new(&gdn_cfg, DType::F32, device)?;
                 (Mixer::Linear(gdn), Some(Mutex::new(cache)))
             };
 
@@ -830,8 +830,10 @@ impl ModelWeights {
                         .expect("linear layer must have a recurrent cache")
                         .lock()
                         .unwrap();
-                    gdn.forward(&x.to_dtype(self.dtype)?, &mut gdn_cache, batch_kind)?
-                        .to_dtype(x.dtype())?
+                    // Feed the GDN mixer the F32 residual directly: its backend already computes in
+                    // F32 internally, so a bf16 boundary just adds a cast storm (in, out, and every
+                    // internal to_dtype(F32)). Staying F32 makes those conversions no-ops.
+                    gdn.forward(&x, &mut gdn_cache, batch_kind)?
                 }
             };
             let x = (x + residual)?;

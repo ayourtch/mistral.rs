@@ -450,7 +450,11 @@ pub fn causal_conv1d_cuda(
     match x.dtype() {
         DType::F16 => cuda_fwd::<half::f16>(x, weight, conv_state, kernel_size, is_update, 0),
         DType::BF16 => cuda_fwd::<half::bf16>(x, weight, conv_state, kernel_size, is_update, 1),
-        other => candle_core::bail!("causal_conv1d_cuda only supports f16/bf16, got {:?}", other),
+        DType::F32 => cuda_fwd::<f32>(x, weight, conv_state, kernel_size, is_update, 2),
+        other => candle_core::bail!(
+            "causal_conv1d_cuda only supports f16/bf16/f32, got {:?}",
+            other
+        ),
     }
 }
 
@@ -623,8 +627,22 @@ pub fn prepare_recurrence_inputs_cuda(
             head_v_dim,
             1,
         ),
+        DType::F32 => cuda_fwd::<f32>(
+            mixed_qkv,
+            b,
+            a,
+            a_log,
+            dt_bias,
+            batch_size,
+            seq_len,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            2,
+        ),
         other => candle_core::bail!(
-            "prepare_recurrence_inputs_cuda only supports f16/bf16, got {:?}",
+            "prepare_recurrence_inputs_cuda only supports f16/bf16/f32, got {:?}",
             other
         ),
     }
@@ -788,8 +806,22 @@ pub fn fused_decode_recurrence_cuda(
             head_v_dim,
             1,
         ),
+        DType::F32 => cuda_fwd::<f32>(
+            mixed_qkv,
+            b,
+            a,
+            a_log,
+            dt_bias,
+            state,
+            batch_size,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            2,
+        ),
         other => candle_core::bail!(
-            "fused_decode_recurrence_cuda only supports f16/bf16, got {:?}",
+            "fused_decode_recurrence_cuda only supports f16/bf16/f32, got {:?}",
             other
         ),
     }
@@ -888,7 +920,11 @@ pub fn rmsnorm_gated_cuda(x: &Tensor, gate: &Tensor, weight: &Tensor, eps: f64) 
     match x.dtype() {
         DType::F16 => cuda_fwd::<half::f16>(x, gate, weight, eps, 0),
         DType::BF16 => cuda_fwd::<half::bf16>(x, gate, weight, eps, 1),
-        other => candle_core::bail!("rmsnorm_gated_cuda only supports f16/bf16, got {:?}", other),
+        DType::F32 => cuda_fwd::<f32>(x, gate, weight, eps, 2),
+        other => candle_core::bail!(
+            "rmsnorm_gated_cuda only supports f16/bf16/f32, got {:?}",
+            other
+        ),
     }
 }
 
@@ -992,8 +1028,9 @@ pub fn fused_gdn_gating_cuda(
     match b.dtype() {
         DType::F16 => cuda_fwd::<half::f16>(b, a, a_log, dt_bias, 0),
         DType::BF16 => cuda_fwd::<half::bf16>(b, a, a_log, dt_bias, 1),
+        DType::F32 => cuda_fwd::<f32>(b, a, a_log, dt_bias, 2),
         other => candle_core::bail!(
-            "fused_gdn_gating_cuda only supports f16/bf16, got {:?}",
+            "fused_gdn_gating_cuda only supports f16/bf16/f32, got {:?}",
             other
         ),
     }

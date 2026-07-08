@@ -632,12 +632,17 @@ extern "C" void causal_conv1d_update(const void *x, const void *weight,
     causal_conv1d_update_kernel<__half><<<grid, block, 0, custream>>>(
         (const __half *)x, (const __half *)weight, (__half *)conv_state,
         (__half *)output, batch_size, conv_dim, kernel_size);
-  } else {
+  } else if (dtype == 1) {
     // bf16
     causal_conv1d_update_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)weight,
         (__nv_bfloat16 *)conv_state, (__nv_bfloat16 *)output, batch_size,
         conv_dim, kernel_size);
+  } else {
+    // f32
+    causal_conv1d_update_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)x, (const float *)weight, (float *)conv_state,
+        (float *)output, batch_size, conv_dim, kernel_size);
   }
 }
 
@@ -729,7 +734,7 @@ extern "C" void causal_conv1d_full(const void *x, const void *weight,
     save_conv_state_kernel<__half><<<grid2, block, 0, custream>>>(
         (const __half *)x, (__half *)conv_state_out, batch_size, conv_dim,
         seq_len, kernel_size);
-  } else {
+  } else if (dtype == 1) {
     causal_conv1d_full_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)weight,
         (__nv_bfloat16 *)output, batch_size, conv_dim, seq_len, kernel_size);
@@ -737,6 +742,14 @@ extern "C" void causal_conv1d_full(const void *x, const void *weight,
     save_conv_state_kernel<__nv_bfloat16><<<grid2, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (__nv_bfloat16 *)conv_state_out, batch_size,
         conv_dim, seq_len, kernel_size);
+  } else {
+    causal_conv1d_full_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)x, (const float *)weight, (float *)output, batch_size,
+        conv_dim, seq_len, kernel_size);
+    dim3 grid2((conv_dim + 255) / 256, batch_size);
+    save_conv_state_kernel<float><<<grid2, block, 0, custream>>>(
+        (const float *)x, (float *)conv_state_out, batch_size, conv_dim,
+        seq_len, kernel_size);
   }
 }
 
@@ -843,12 +856,17 @@ extern "C" void gdn_prepare_recurrence(
         (const __half *)mixed_qkv, (const __half *)b, (const __half *)a, a_log,
         dt_bias, q_out, k_out, v_out, g_out, beta_out, batch_size, seq_len,
         num_k_heads, num_v_heads, head_k_dim, head_v_dim);
-  } else {
+  } else if (dtype == 1) {
     gdn_prepare_recurrence_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
         (const __nv_bfloat16 *)a, a_log, dt_bias, q_out, k_out, v_out, g_out,
         beta_out, batch_size, seq_len, num_k_heads, num_v_heads, head_k_dim,
         head_v_dim);
+  } else {
+    gdn_prepare_recurrence_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)mixed_qkv, (const float *)b, (const float *)a, a_log,
+        dt_bias, q_out, k_out, v_out, g_out, beta_out, batch_size, seq_len,
+        num_k_heads, num_v_heads, head_k_dim, head_v_dim);
   }
 }
 
@@ -1089,12 +1107,17 @@ extern "C" void gdn_decode_recurrence(
                                          a_log, dt_bias, state, output,
                                          batch_size, num_k_heads, num_v_heads,
                                          head_v_dim);
-    } else {
+    } else if (dtype == 1) {
       gdn_decode_recurrence_kernel<__nv_bfloat16, 128, BV>
           <<<grid, block, 0, custream>>>(
               (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
               (const __nv_bfloat16 *)a, a_log, dt_bias, state, output,
               batch_size, num_k_heads, num_v_heads, head_v_dim);
+    } else {
+      gdn_decode_recurrence_kernel<float, 128, BV><<<grid, block, 0, custream>>>(
+          (const float *)mixed_qkv, (const float *)b, (const float *)a, a_log,
+          dt_bias, state, output, batch_size, num_k_heads, num_v_heads,
+          head_v_dim);
     }
   } else if (head_k_dim == 64) {
     if (dtype == 0) {
@@ -1104,12 +1127,17 @@ extern "C" void gdn_decode_recurrence(
                                          a_log, dt_bias, state, output,
                                          batch_size, num_k_heads, num_v_heads,
                                          head_v_dim);
-    } else {
+    } else if (dtype == 1) {
       gdn_decode_recurrence_kernel<__nv_bfloat16, 64, BV>
           <<<grid, block, 0, custream>>>(
               (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
               (const __nv_bfloat16 *)a, a_log, dt_bias, state, output,
               batch_size, num_k_heads, num_v_heads, head_v_dim);
+    } else {
+      gdn_decode_recurrence_kernel<float, 64, BV><<<grid, block, 0, custream>>>(
+          (const float *)mixed_qkv, (const float *)b, (const float *)a, a_log,
+          dt_bias, state, output, batch_size, num_k_heads, num_v_heads,
+          head_v_dim);
     }
   } else {
     constexpr int MAX_K = 256;
@@ -1120,12 +1148,18 @@ extern "C" void gdn_decode_recurrence(
               (const __half *)mixed_qkv, (const __half *)b, (const __half *)a,
               a_log, dt_bias, state, output, batch_size, num_k_heads,
               num_v_heads, head_k_dim, head_v_dim);
-    } else {
+    } else if (dtype == 1) {
       gdn_decode_recurrence_kernel_fallback<__nv_bfloat16, BV, MAX_K>
           <<<grid, block, smem, custream>>>(
               (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
               (const __nv_bfloat16 *)a, a_log, dt_bias, state, output,
               batch_size, num_k_heads, num_v_heads, head_k_dim, head_v_dim);
+    } else {
+      gdn_decode_recurrence_kernel_fallback<float, BV, MAX_K>
+          <<<grid, block, smem, custream>>>(
+              (const float *)mixed_qkv, (const float *)b, (const float *)a,
+              a_log, dt_bias, state, output, batch_size, num_k_heads,
+              num_v_heads, head_k_dim, head_v_dim);
     }
   }
 }
@@ -1198,11 +1232,15 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
     gdn_rmsnorm_gated_kernel<__half><<<grid, block, 0, custream>>>(
         (const __half *)x, (const __half *)gate, (const __half *)weight,
         (__half *)output, rows, hidden_dim, eps);
-  } else {
+  } else if (dtype == 1) {
     gdn_rmsnorm_gated_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)gate,
         (const __nv_bfloat16 *)weight, (__nv_bfloat16 *)output, rows,
         hidden_dim, eps);
+  } else {
+    gdn_rmsnorm_gated_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)x, (const float *)gate, (const float *)weight,
+        (float *)output, rows, hidden_dim, eps);
   }
 }
 
@@ -1263,10 +1301,14 @@ extern "C" void fused_gdn_gating(const void *b, const void *a,
     fused_gdn_gating_kernel<__half><<<grid, block, 0, custream>>>(
         (const __half *)b, (const __half *)a, a_log, dt_bias,
         (__half *)beta_out, (__half *)g_out, total_elements, num_heads);
-  } else {
+  } else if (dtype == 1) {
     fused_gdn_gating_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)b, (const __nv_bfloat16 *)a, a_log, dt_bias,
         (__nv_bfloat16 *)beta_out, (__nv_bfloat16 *)g_out, total_elements,
         num_heads);
+  } else {
+    fused_gdn_gating_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)b, (const float *)a, a_log, dt_bias, (float *)beta_out,
+        (float *)g_out, total_elements, num_heads);
   }
 }
