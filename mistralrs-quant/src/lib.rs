@@ -1412,6 +1412,54 @@ pub fn try_fused_quantized_qkv(
     Ok(Some(gguf::fast_mmvq::fused_qkv(&q_q, &k_q, &v_q, xs)?))
 }
 
+/// Two matmuls sharing one lhs `xs`, with a single input quantization. Reuses the
+/// 3-way `fused_qkv` kernel with the second weight passed twice and the redundant
+/// third output discarded (one extra in-kernel matvec, no extra launch - decode is
+/// host-bound). Returns `(a @ xs, b @ xs)`. None when unsupported (falls back to two forwards).
+#[cfg(feature = "cuda")]
+pub fn try_fused_quantized_pair(
+    xs: &Tensor,
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+) -> Result<Option<(Tensor, Tensor)>> {
+    if !xs.device().is_cuda() {
+        return Ok(None);
+    }
+    if a.has_bias() || b.has_bias() {
+        return Ok(None);
+    }
+    if !matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        return Ok(None);
+    }
+
+    let Some(a_q) = a.get_qtensor() else {
+        return Ok(None);
+    };
+    let Some(b_q) = b.get_qtensor() else {
+        return Ok(None);
+    };
+    let dtype = a_q.dtype();
+    if dtype != b_q.dtype() || !gguf::fast_mmvq::supports(dtype) {
+        return Ok(None);
+    }
+
+    let Some((&input_cols, batch_dims)) = xs.dims().split_last() else {
+        return Ok(None);
+    };
+    let flat_batch = batch_dims.iter().product::<usize>();
+    if flat_batch == 0 || flat_batch > gguf::fast_mmvq::MMVQ_MAX_BATCH {
+        return Ok(None);
+    }
+    let (_, a_cols) = a_q.shape().dims2()?;
+    let (_, b_cols) = b_q.shape().dims2()?;
+    if input_cols != a_cols || input_cols != b_cols {
+        return Ok(None);
+    }
+
+    let (out_a, out_b, _) = gguf::fast_mmvq::fused_qkv(&a_q, &b_q, &b_q, xs)?;
+    Ok(Some((out_a, out_b)))
+}
+
 /// Metal fused gate+up: single Metal kernel that does both matmuls with shared
 /// x reads and applies the GLU activation in-register before writing one output.
 #[cfg(feature = "metal")]

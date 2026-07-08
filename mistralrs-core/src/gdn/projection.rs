@@ -40,15 +40,34 @@ impl GdnInputProjection {
                 in_proj_z,
                 in_proj_b,
                 in_proj_a,
-            } => GdnProjection::from_split(
-                in_proj_qkv.forward(x)?,
-                in_proj_z.forward(x)?,
-                in_proj_b.forward(x)?,
-                in_proj_a.forward(x)?,
-                dims,
-                batch_size,
-                seq_len,
-            ),
+            } => {
+                let (mixed_qkv, mixed_z) = {
+                    #[cfg(feature = "cuda")]
+                    {
+                        match mistralrs_quant::try_fused_quantized_pair(
+                            x,
+                            in_proj_qkv.as_ref(),
+                            in_proj_z.as_ref(),
+                        )? {
+                            Some(pair) => pair,
+                            None => (in_proj_qkv.forward(x)?, in_proj_z.forward(x)?),
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        (in_proj_qkv.forward(x)?, in_proj_z.forward(x)?)
+                    }
+                };
+                GdnProjection::from_split(
+                    mixed_qkv,
+                    mixed_z,
+                    in_proj_b.forward(x)?,
+                    in_proj_a.forward(x)?,
+                    dims,
+                    batch_size,
+                    seq_len,
+                )
+            }
         }
     }
 }
