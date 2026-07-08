@@ -30,7 +30,7 @@ impl RmsNormGated {
             && x.rank() == 2
             && gate.shape() == x.shape()
             && self.weight.dtype() == x.dtype()
-            && matches!(x.dtype(), DType::F16 | DType::BF16)
+            && matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32)
         {
             return crate::cuda::gdn::rmsnorm_gated_cuda(x, gate, &self.weight, self.eps);
         }
