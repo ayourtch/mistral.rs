@@ -78,6 +78,15 @@ struct Mlp {
 
 impl Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Some(y) = mistralrs_quant::try_fused_quantized_gate_up(
+            xs,
+            self.gate.as_ref(),
+            self.up.as_ref(),
+            mistralrs_quant::GluActivationType::Silu,
+        )? {
+            return self.down.forward(&y);
+        }
         let gate = self.gate.forward(xs)?;
         let up = self.up.forward(xs)?;
         let y = crate::ops::mul_and_act(&gate, &up, crate::layers::Activation::Silu)?;
