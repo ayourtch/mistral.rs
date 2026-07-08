@@ -1202,6 +1202,10 @@ impl Sequence {
         self.last_logprob = tok.logprob;
         self.last_is_done = *is_done;
 
+        if std::env::var("MISTRALRS_DUMP_TOKENS").is_ok() {
+            eprintln!("DUMPTOK {}", tok.token);
+        }
+
         if let Some(ref mut tool_call_state) = self.tool_call_state {
             tool_call_state.observe_token(tok.token, &completion_bytes);
         }
