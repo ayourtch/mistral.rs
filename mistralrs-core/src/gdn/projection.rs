@@ -16,6 +16,18 @@ pub enum GdnInputProjection {
     },
 }
 
+fn fused_pair_or_separate(
+    a: &dyn QuantMethod,
+    b: &dyn QuantMethod,
+    x: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    if let Some(pair) = mistralrs_quant::try_fused_quantized_pair(x, a, b)? {
+        return Ok(pair);
+    }
+    Ok((a.forward(x)?, b.forward(x)?))
+}
+
 impl GdnInputProjection {
     pub fn forward(
         &self,
@@ -41,28 +53,18 @@ impl GdnInputProjection {
                 in_proj_b,
                 in_proj_a,
             } => {
-                let (mixed_qkv, mixed_z) = {
-                    #[cfg(feature = "cuda")]
-                    {
-                        match mistralrs_quant::try_fused_quantized_pair(
-                            x,
-                            in_proj_qkv.as_ref(),
-                            in_proj_z.as_ref(),
-                        )? {
-                            Some(pair) => pair,
-                            None => (in_proj_qkv.forward(x)?, in_proj_z.forward(x)?),
-                        }
-                    }
-                    #[cfg(not(feature = "cuda"))]
-                    {
-                        (in_proj_qkv.forward(x)?, in_proj_z.forward(x)?)
-                    }
-                };
+                let (mixed_qkv, mixed_z) = fused_pair_or_separate(
+                    in_proj_qkv.as_ref(),
+                    in_proj_z.as_ref(),
+                    x,
+                )?;
+                let (mixed_b, mixed_a) =
+                    fused_pair_or_separate(in_proj_b.as_ref(), in_proj_a.as_ref(), x)?;
                 GdnProjection::from_split(
                     mixed_qkv,
                     mixed_z,
-                    in_proj_b.forward(x)?,
-                    in_proj_a.forward(x)?,
+                    mixed_b,
+                    mixed_a,
                     dims,
                     batch_size,
                     seq_len,

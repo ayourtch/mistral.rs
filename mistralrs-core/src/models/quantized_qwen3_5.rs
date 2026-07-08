@@ -428,6 +428,19 @@ fn gguf_matmul(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod
     })?))
 }
 
+// The GDN ssm_beta/ssm_alpha projections ship as F32 in the GGUF, so candle runs them as a
+// cublas GEMV (dot_kernel + reduce_1Block = 2 kernels each). Requantize to Q8_0 at load so they
+// take the fast mmvq path and can share one input-quantize via try_fused_quantized_pair. Q8_0 is
+// 8-bit with per-block scale; these feed the recurrence gate/decay (A_log itself stays F32).
+fn gguf_matmul_q8_0(
+    q: candle_core::quantized::QTensor,
+    device: &Device,
+) -> Result<Arc<dyn QuantMethod>> {
+    let w = q.dequantize(device)?.to_dtype(DType::F32)?;
+    let qw = candle_core::quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?;
+    gguf_matmul(qw)
+}
+
 // i-quant (IQ4_XS/IQ3_S) tensors have no plain (non-MoE) CUDA matmul kernel, so dequantize
 // them to `dtype` at load and run as a dense linear. Used for the small GDN attn_qkv/attn_gate
 // projections; the (large) MoE experts stay quantized via the indexed-moe kernel.
@@ -684,11 +697,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
                         device,
                         dtype,
                     )?,
-                    in_proj_b: gguf_matmul(
+                    in_proj_b: gguf_matmul_q8_0(
                         ct.tensor(&format!("{prefix}.ssm_beta.weight"), device)?,
+                        device,
                     )?,
-                    in_proj_a: gguf_matmul(
+                    in_proj_a: gguf_matmul_q8_0(
                         ct.tensor(&format!("{prefix}.ssm_alpha.weight"), device)?,
+                        device,
                     )?,
                 };
 
