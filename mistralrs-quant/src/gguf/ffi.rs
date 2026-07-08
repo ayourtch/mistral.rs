@@ -1168,6 +1168,7 @@ extern "C" {
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_bf16_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_bf16_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_bf16_fused_glu);
+    declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_bf16_fused_glu);
 
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_0_f16_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_1_f16_fused_glu);
@@ -1179,6 +1180,7 @@ extern "C" {
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_f16_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_f16_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_f16_fused_glu);
+    declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_f16_fused_glu);
 
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_0_f32_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_1_f32_fused_glu);
@@ -1190,6 +1192,7 @@ extern "C" {
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_f32_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_f32_fused_glu);
     declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_f32_fused_glu);
+    declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_f32_fused_glu);
 
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_bf16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_bf16_fused_qkv);
@@ -1201,6 +1204,7 @@ extern "C" {
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_bf16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_bf16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_bf16_fused_qkv);
+    declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_bf16_fused_qkv);
 
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_f16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_f16_fused_qkv);
@@ -1212,6 +1216,7 @@ extern "C" {
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_f16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_f16_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_f16_fused_qkv);
+    declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_f16_fused_qkv);
 
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_f32_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_f32_fused_qkv);
@@ -1223,6 +1228,7 @@ extern "C" {
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_f32_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_f32_fused_qkv);
     declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_f32_fused_qkv);
+    declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_f32_fused_qkv);
 
     /// BF16 -> Q8_1 quantize
     pub fn launch_mmvq_gguf_quantize_q8_1_bf16(

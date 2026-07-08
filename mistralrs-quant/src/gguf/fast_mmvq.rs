@@ -235,6 +235,10 @@ fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLaunc
         (DType::F32, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f32_fused_glu),
         (DType::F32, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f32_fused_glu),
         (DType::F32, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f32_fused_glu),
+
+        (DType::BF16, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_bf16_fused_glu),
+        (DType::F16, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_f16_fused_glu),
+        (DType::F32, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_f32_fused_glu),
         _ => None,
     }
 }
@@ -277,6 +281,10 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
         (DType::F32, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f32_fused_qkv),
         (DType::F32, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f32_fused_qkv),
         (DType::F32, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f32_fused_qkv),
+
+        (DType::BF16, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_bf16_fused_qkv),
+        (DType::F16, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_f16_fused_qkv),
+        (DType::F32, GgmlDType::Iq4Xs) => Some(ffi::launch_mmvq_gguf_iq4_xs_f32_fused_qkv),
         _ => None,
     }
 }
