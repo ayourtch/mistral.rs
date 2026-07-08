@@ -42,6 +42,42 @@ impl Drop for CudaGraphHandle {
     }
 }
 
+fn dump_graph_node_histogram(graph: sys::CUgraph) {
+    let mut num: usize = 0;
+    if unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut num) }
+        != sys::CUresult::CUDA_SUCCESS
+    {
+        return;
+    }
+    let mut nodes: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); num];
+    if unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut num) }
+        != sys::CUresult::CUDA_SUCCESS
+    {
+        return;
+    }
+    let mut counts = [0usize; 12];
+    for &node in &nodes {
+        let mut ty = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL;
+        if unsafe { sys::cuGraphNodeGetType(node, &mut ty) } == sys::CUresult::CUDA_SUCCESS {
+            let idx = ty as usize;
+            if idx < counts.len() {
+                counts[idx] += 1;
+            }
+        }
+    }
+    let names = [
+        "KERNEL", "MEMCPY", "MEMSET", "HOST", "GRAPH", "EMPTY", "WAIT_EVENT", "EVENT_RECORD",
+        "EXT_SEMA_SIGNAL", "EXT_SEMA_WAIT", "MEM_ALLOC", "MEM_FREE",
+    ];
+    let hist: Vec<String> = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, &c)| c > 0)
+        .map(|(i, c)| format!("{}={c}", names[i]))
+        .collect();
+    eprintln!("[graph nodes] total={num} {}", hist.join(" "));
+}
+
 impl CudaGraphHandle {
     pub(crate) fn end_capture(stream: &Arc<CudaStream>) -> candle_core::Result<Option<Self>> {
         let mut graph = std::ptr::null_mut();
@@ -62,6 +98,10 @@ impl CudaGraphHandle {
             let _ = unsafe { sys::cuGraphDestroy(graph) };
             return Err(candle_core::Error::msg(format!("{result:?}"))
                 .context("CUDA graph instantiate failed"));
+        }
+
+        if std::env::var("CUDA_GRAPH_DUMP_NODES").is_ok() {
+            dump_graph_node_histogram(graph);
         }
 
         Ok(Some(Self {
