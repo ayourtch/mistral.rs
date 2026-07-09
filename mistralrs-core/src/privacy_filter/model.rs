@@ -3,6 +3,7 @@
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Linear, Module, VarBuilder};
 use mistralrs_quant::softmax_with_sinks;
+use rayon::prelude::*;
 
 use crate::layers_masker::BidirectionalMasker;
 
@@ -10,6 +11,30 @@ use super::config::Config;
 
 const SWIGLU_ALPHA: f64 = 1.702;
 const SWIGLU_LIMIT: f64 = 7.0;
+
+// attention is a symmetric +/-128 band, so process queries in tiles that only touch reachable keys
+const Q_TILE: usize = 256;
+
+// borrow a contiguous cpu f32 tensor as a flat slice; the returned guard keeps the storage alive
+fn cpu_f32<'a>(
+    t: &'a Tensor,
+    len: usize,
+) -> Result<(
+    &'a [f32],
+    impl std::ops::Deref<Target = candle_core::Storage> + 'a,
+)> {
+    let (s, l) = t.storage_and_layout();
+    // from_raw_parts below assumes a dense f32 run of `len` starting at the layout offset
+    if !l.is_contiguous() || l.shape().elem_count() != len {
+        candle_core::bail!("cpu_f32: expected a contiguous tensor of {len} elements");
+    }
+    let ptr = match &*s {
+        candle_core::Storage::Cpu(c) => c.as_slice::<f32>()?[l.start_offset()..].as_ptr(),
+        _ => candle_core::bail!("privacy_filter cpu path only"),
+    };
+    let sl = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Ok((sl, s))
+}
 
 struct RmsNorm {
     weight: Tensor,
@@ -121,6 +146,7 @@ struct Attention {
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
+    window: usize,
 }
 
 impl Attention {
@@ -137,6 +163,7 @@ impl Attention {
             n_head: nh,
             n_kv_head: nkv,
             head_dim: hd,
+            window: cfg.sliding_window,
         })
     }
 
@@ -175,25 +202,153 @@ impl Attention {
         let k = self.repeat_kv(k)?.contiguous()?;
         let v = self.repeat_kv(v)?.contiguous()?;
 
-        let att = q.matmul(&k.transpose(2, 3)?.contiguous()?)?;
-        let att = softmax_with_sinks(&att, &self.sinks, Some(mask))?;
+        let out = self.banded_attention(&q, &k, &v, mask, n)?;
 
-        let out = att.matmul(&v)?;
         self.o.forward(
             &out.transpose(1, 2)?
                 .reshape((b, n, self.n_head * self.head_dim))?,
         )
     }
+
+    // Hand-rolled +/-window attention: parallel over heads, direct single-threaded gemm per tile,
+    // sink+mask softmax inlined. Avoids candle firing a 24-thread fork-join per tiny per-head matmul.
+    fn banded_attention(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: &Tensor,
+        n: usize,
+    ) -> Result<Tensor> {
+        let hh = self.n_head;
+        let hd = self.head_dim;
+        let win = self.window;
+        let dev = q.device();
+
+        // the banded kernel is cpu-only; other devices take the dense candle path
+        if !dev.is_cpu() {
+            let att = q.matmul(&k.transpose(2, 3)?.contiguous()?)?;
+            let att = softmax_with_sinks(&att, &self.sinks, Some(mask))?;
+            return att.matmul(v);
+        }
+
+        let (q_all, _qg) = cpu_f32(q, hh * n * hd)?;
+        let (k_all, _kg) = cpu_f32(k, hh * n * hd)?;
+        let (v_all, _vg) = cpu_f32(v, hh * n * hd)?;
+        let (m_all, _mg) = cpu_f32(mask, n * n)?;
+        let sinks = self.sinks.to_vec1::<f32>()?;
+
+        let heads: Vec<Vec<f32>> = (0..hh)
+            .into_par_iter()
+            .map(|head| {
+                let qh = &q_all[head * n * hd..(head + 1) * n * hd];
+                let kh = &k_all[head * n * hd..(head + 1) * n * hd];
+                let vh = &v_all[head * n * hd..(head + 1) * n * hd];
+                let sink = sinks[head];
+                let mut o = vec![0f32; n * hd];
+
+                let mut r0 = 0;
+                while r0 < n {
+                    let t = Q_TILE.min(n - r0);
+                    let c0 = r0.saturating_sub(win);
+                    let c1 = (r0 + t + win).min(n);
+                    let w = c1 - c0;
+
+                    let mut sc = vec![0f32; t * w];
+                    unsafe {
+                        gemm::gemm(
+                            t,
+                            w,
+                            hd,
+                            sc.as_mut_ptr(),
+                            1,
+                            w as isize,
+                            false,
+                            qh[r0 * hd..].as_ptr(),
+                            1,
+                            hd as isize,
+                            kh[c0 * hd..].as_ptr(),
+                            hd as isize,
+                            1,
+                            0f32,
+                            1f32,
+                            false,
+                            false,
+                            false,
+                            gemm::Parallelism::None,
+                        );
+                    }
+
+                    for i in 0..t {
+                        let ri = r0 + i;
+                        let row = &mut sc[i * w..(i + 1) * w];
+                        let mrow = &m_all[ri * n + c0..ri * n + c0 + w];
+                        let mut mx = sink;
+                        for j in 0..w {
+                            let z = row[j] + mrow[j];
+                            row[j] = z;
+                            if z > mx {
+                                mx = z;
+                            }
+                        }
+                        let mut sum = (sink - mx).exp();
+                        for z in row.iter_mut() {
+                            let e = (*z - mx).exp();
+                            *z = e;
+                            sum += e;
+                        }
+                        let inv = 1.0 / sum;
+                        for z in row.iter_mut() {
+                            *z *= inv;
+                        }
+                    }
+
+                    unsafe {
+                        gemm::gemm(
+                            t,
+                            hd,
+                            w,
+                            o[r0 * hd..].as_mut_ptr(),
+                            1,
+                            hd as isize,
+                            false,
+                            sc.as_ptr(),
+                            1,
+                            w as isize,
+                            vh[c0 * hd..].as_ptr(),
+                            1,
+                            hd as isize,
+                            0f32,
+                            1f32,
+                            false,
+                            false,
+                            false,
+                            gemm::Parallelism::None,
+                        );
+                    }
+                    r0 += t;
+                }
+                o
+            })
+            .collect();
+
+        let mut flat = Vec::with_capacity(hh * n * hd);
+        for h in heads {
+            flat.extend_from_slice(&h);
+        }
+        Tensor::from_vec(flat, (1, hh, n, hd), dev)
+    }
 }
 
 struct Moe {
     router: Linear,
-    /// per-expert `[hidden, 2 * intermediate]`, gate and up are concatenated halves
-    gate_up: Vec<Tensor>,
-    gate_up_bias: Vec<Tensor>,
-    /// per-expert `[intermediate, hidden]`
-    down: Vec<Tensor>,
-    down_bias: Vec<Tensor>,
+    /// `[n_exp, hidden, 2 * intermediate]` contiguous, gate and up are concatenated halves
+    gate_up: Tensor,
+    gate_up_bias: Tensor,
+    /// `[n_exp, intermediate, hidden]` contiguous
+    down: Tensor,
+    down_bias: Tensor,
+    n_exp: usize,
     top_k: usize,
     inter: usize,
 }
@@ -204,52 +359,29 @@ impl Moe {
         let (h, i) = (cfg.hidden_size, cfg.intermediate_size);
 
         let vb_e = vb.pp("experts");
-        let gate_up_all = vb_e.get((n_exp, h, 2 * i), "gate_up_proj")?;
-        let gate_up_bias_all = vb_e.get((n_exp, 2 * i), "gate_up_proj_bias")?;
-        let down_all = vb_e.get((n_exp, i, h), "down_proj")?;
-        let down_bias_all = vb_e.get((n_exp, h), "down_proj_bias")?;
-
-        let slice = |t: &Tensor| -> Result<Vec<Tensor>> {
-            (0..n_exp).map(|e| t.i(e)?.contiguous()).collect()
-        };
-
         Ok(Self {
             router: candle_nn::linear(h, n_exp, vb.pp("router"))?,
-            gate_up: slice(&gate_up_all)?,
-            gate_up_bias: slice(&gate_up_bias_all)?,
-            down: slice(&down_all)?,
-            down_bias: slice(&down_bias_all)?,
+            gate_up: vb_e.get((n_exp, h, 2 * i), "gate_up_proj")?.contiguous()?,
+            gate_up_bias: vb_e
+                .get((n_exp, 2 * i), "gate_up_proj_bias")?
+                .contiguous()?,
+            down: vb_e.get((n_exp, i, h), "down_proj")?.contiguous()?,
+            down_bias: vb_e.get((n_exp, h), "down_proj_bias")?.contiguous()?,
+            n_exp,
             top_k: cfg.num_experts_per_tok,
             inter: i,
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, n, h) = xs.dims3()?;
-        let xs = xs.reshape((b * n, h))?;
+    fn forward_candle(
+        &self,
+        xs: &Tensor,
+        per_expert: &[Vec<(u32, f32)>],
+        b: usize,
+        n: usize,
+        h: usize,
+    ) -> Result<Tensor> {
         let dev = xs.device();
-
-        let logits = self.router.forward(&xs)?.to_dtype(DType::F32)?;
-        let logits = logits.to_vec2::<f32>()?;
-
-        // route on the host: top-k of 128 is cheap and keeps the tie-break identical to torch
-        let n_exp = self.gate_up.len();
-        let mut per_expert: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_exp];
-        for (tok, row) in logits.iter().enumerate() {
-            let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
-            let chosen = &order[..self.top_k];
-
-            let max = chosen.iter().map(|&e| row[e]).fold(f32::MIN, f32::max);
-            let exps: Vec<f32> = chosen.iter().map(|&e| (row[e] - max).exp()).collect();
-            let sum: f32 = exps.iter().sum();
-
-            // HF divides by top_k here and multiplies the block output by top_k, which cancels
-            for (slot, &e) in chosen.iter().enumerate() {
-                per_expert[e].push((tok as u32, exps[slot] / sum));
-            }
-        }
-
         let mut out = Tensor::zeros((b * n, h), DType::F32, dev)?;
 
         for (e, toks) in per_expert.iter().enumerate() {
@@ -265,10 +397,9 @@ impl Moe {
             let x_e = xs.index_select(&idx, 0)?;
 
             let gu = x_e
-                .matmul(&self.gate_up[e])?
-                .broadcast_add(&self.gate_up_bias[e])?;
+                .matmul(&self.gate_up.i(e)?.contiguous()?)?
+                .broadcast_add(&self.gate_up_bias.i(e)?)?;
 
-            // gate and up are concatenated halves here, unlike gpt-oss which interleaves them
             let gate = gu.narrow(1, 0, self.inter)?;
             let up = gu.narrow(1, self.inter, self.inter)?;
 
@@ -279,16 +410,173 @@ impl Moe {
             let act = ((up + 1.0)? * glu)?;
 
             let y = act
-                .matmul(&self.down[e])?
-                .broadcast_add(&self.down_bias[e])?;
+                .matmul(&self.down.i(e)?.contiguous()?)?
+                .broadcast_add(&self.down_bias.i(e)?)?;
 
             let w = Tensor::from_vec(weights, (m, 1), dev)?;
-            let y = y.broadcast_mul(&w)?;
-
-            out = out.index_add(&idx, &y, 0)?;
+            out = out.index_add(&idx, &y.broadcast_mul(&w)?, 0)?;
         }
 
         out.reshape((b, n, h))
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (b, n, h) = xs.dims3()?;
+        let xs = xs.reshape((b * n, h))?;
+        let dev = xs.device();
+
+        let logits = self.router.forward(&xs)?.to_dtype(DType::F32)?;
+        let logits = logits.flatten_all()?.to_vec1::<f32>()?;
+
+        // route on the host: allocation-free top-k scan, strict > preserves the stable torch tie-break
+        let n_exp = self.n_exp;
+        let mut per_expert: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_exp];
+        for tok in 0..b * n {
+            let row = &logits[tok * n_exp..(tok + 1) * n_exp];
+            let mut top: [(u32, f32); 4] = [(0, f32::NEG_INFINITY); 4];
+            for (e, &v) in row.iter().enumerate() {
+                if v > top[3].1 {
+                    let mut j = 3;
+                    while j > 0 && v > top[j - 1].1 {
+                        top[j] = top[j - 1];
+                        j -= 1;
+                    }
+                    top[j] = (e as u32, v);
+                }
+            }
+            let chosen = &top[..self.top_k];
+
+            let max = chosen.iter().map(|&(_, v)| v).fold(f32::MIN, f32::max);
+            let exps: [f32; 4] = std::array::from_fn(|s| {
+                if s < self.top_k {
+                    (chosen[s].1 - max).exp()
+                } else {
+                    0.0
+                }
+            });
+            let sum: f32 = exps[..self.top_k].iter().sum();
+
+            // HF divides by top_k here and multiplies the block output by top_k, which cancels
+            for (slot, &(e, _)) in chosen.iter().enumerate() {
+                per_expert[e as usize].push((tok as u32, exps[slot] / sum));
+            }
+        }
+
+        // the fused gemm path is cpu-only; other devices take the candle path
+        if !dev.is_cpu() {
+            return self.forward_candle(&xs, &per_expert, b, n, h);
+        }
+
+        debug_assert!(xs.is_contiguous());
+        let inter = self.inter;
+        let (x_all, _xg) = cpu_f32(&xs, b * n * h)?;
+        let (gu_all, _gg) = cpu_f32(&self.gate_up, self.n_exp * h * 2 * inter)?;
+        let (gub_all, _gbg) = cpu_f32(&self.gate_up_bias, self.n_exp * 2 * inter)?;
+        let (dn_all, _dg) = cpu_f32(&self.down, self.n_exp * inter * h)?;
+        let (dnb_all, _dbg) = cpu_f32(&self.down_bias, self.n_exp * h)?;
+
+        // one output buffer per expert, computed in parallel; each expert's gemms run single-threaded
+        let results: Vec<(usize, Vec<f32>)> = per_expert
+            .par_iter()
+            .enumerate()
+            .filter(|(_, toks)| !toks.is_empty())
+            .map(|(e, toks)| {
+                let m = toks.len();
+                let gu_w = &gu_all[e * h * 2 * inter..];
+                let dn_w = &dn_all[e * inter * h..];
+                let mut a = vec![0f32; m * h];
+                for (r, (tok, _)) in toks.iter().enumerate() {
+                    let t = *tok as usize;
+                    a[r * h..(r + 1) * h].copy_from_slice(&x_all[t * h..(t + 1) * h]);
+                }
+
+                let mut gu = vec![0f32; m * 2 * inter];
+                unsafe {
+                    gemm::gemm(
+                        m,
+                        2 * inter,
+                        h,
+                        gu.as_mut_ptr(),
+                        1,
+                        (2 * inter) as isize,
+                        false,
+                        a.as_ptr(),
+                        1,
+                        h as isize,
+                        gu_w.as_ptr(),
+                        1,
+                        (2 * inter) as isize,
+                        0f32,
+                        1f32,
+                        false,
+                        false,
+                        false,
+                        gemm::Parallelism::None,
+                    );
+                }
+
+                let gub = &gub_all[e * 2 * inter..e * 2 * inter + 2 * inter];
+                let mut act = vec![0f32; m * inter];
+                for r in 0..m {
+                    let src = &gu[r * 2 * inter..(r + 1) * 2 * inter];
+                    let dst = &mut act[r * inter..(r + 1) * inter];
+                    for j in 0..inter {
+                        let g = (src[j] + gub[j]).min(SWIGLU_LIMIT as f32);
+                        let u = (src[inter + j] + gub[inter + j])
+                            .clamp(-(SWIGLU_LIMIT as f32), SWIGLU_LIMIT as f32);
+                        let sig = 1.0 / (1.0 + (-(SWIGLU_ALPHA as f32) * g).exp());
+                        dst[j] = (u + 1.0) * (g * sig);
+                    }
+                }
+
+                let mut y = vec![0f32; m * h];
+                unsafe {
+                    gemm::gemm(
+                        m,
+                        h,
+                        inter,
+                        y.as_mut_ptr(),
+                        1,
+                        h as isize,
+                        false,
+                        act.as_ptr(),
+                        1,
+                        inter as isize,
+                        dn_w.as_ptr(),
+                        1,
+                        h as isize,
+                        0f32,
+                        1f32,
+                        false,
+                        false,
+                        false,
+                        gemm::Parallelism::None,
+                    );
+                }
+
+                let db = &dnb_all[e * h..e * h + h];
+                for (r, (_, w)) in toks.iter().enumerate() {
+                    let row = &mut y[r * h..(r + 1) * h];
+                    for j in 0..h {
+                        row[j] = (row[j] + db[j]) * w;
+                    }
+                }
+                (e, y)
+            })
+            .collect();
+
+        // deterministic accumulation: ascending expert order (collect preserves input order), tokens ascending
+        let mut out = vec![0f32; b * n * h];
+        for (e, y) in &results {
+            for (r, (tok, _)) in per_expert[*e].iter().enumerate() {
+                let t = *tok as usize;
+                let dst = &mut out[t * h..(t + 1) * h];
+                for (d, s) in dst.iter_mut().zip(&y[r * h..(r + 1) * h]) {
+                    *d += s;
+                }
+            }
+        }
+        Tensor::from_vec(out, (b, n, h), dev)
     }
 }
 
