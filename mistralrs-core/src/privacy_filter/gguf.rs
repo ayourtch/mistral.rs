@@ -13,6 +13,7 @@ use std::path::Path;
 use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 
+use super::kernels;
 use crate::layers_masker::BidirectionalMasker;
 
 const SWIGLU_ALPHA: f64 = 1.702;
@@ -166,6 +167,7 @@ struct Attention {
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
+    window: usize,
 }
 
 impl Attention {
@@ -202,13 +204,19 @@ impl Attention {
         let k = self.repeat_kv(k)?.contiguous()?;
         let v = self.repeat_kv(v)?.contiguous()?;
 
-        let att = q.matmul(&k.transpose(2, 3)?.contiguous()?)?;
-        let att = mistralrs_quant::softmax_with_sinks(&att, &self.sinks, Some(mask))?;
-
-        let out = att
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .reshape((b, n, self.n_head * self.head_dim))?;
+        let out = kernels::banded_attention(
+            &q,
+            &k,
+            &v,
+            mask,
+            &self.sinks,
+            n,
+            self.n_head,
+            self.head_dim,
+            self.window,
+        )?
+        .transpose(1, 2)?
+        .reshape((b, n, self.n_head * self.head_dim))?;
 
         self.o.forward(&out)?.broadcast_add(&self.o_b)
     }
@@ -236,37 +244,38 @@ impl Moe {
             .matmul(&self.router.t()?)?
             .broadcast_add(&self.router_b)?
             .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
+            .flatten_all()?
+            .to_vec1::<f32>()?;
 
         let n_exp = self.gate.len();
-        let mut per_expert: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_exp];
-        for (tok, row) in logits.iter().enumerate() {
-            let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
-            let chosen = &order[..self.top_k];
+        let per_expert = kernels::route_top_k(&logits, b * n, n_exp, self.top_k);
 
-            let max = chosen.iter().map(|&e| row[e]).fold(f32::MIN, f32::max);
-            let exps: Vec<f32> = chosen.iter().map(|&e| (row[e] - max).exp()).collect();
-            let sum: f32 = exps.iter().sum();
+        // gather once into an expert-sorted permutation, then take zero-copy slices per expert
+        let n_assign = b * n * self.top_k;
+        let mut perm: Vec<u32> = Vec::with_capacity(n_assign);
+        let mut weights: Vec<f32> = Vec::with_capacity(n_assign);
+        let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(n_exp);
 
-            for (slot, &e) in chosen.iter().enumerate() {
-                per_expert[e].push((tok as u32, exps[slot] / sum));
+        for toks in per_expert.iter() {
+            let beg = perm.len();
+            for &(t, w) in toks {
+                perm.push(t);
+                weights.push(w);
             }
+            offsets.push((beg, perm.len() - beg));
         }
 
-        let mut out = Tensor::zeros((b * n, h), DType::F32, dev)?;
+        let perm_t = Tensor::from_vec(perm, n_assign, dev)?;
+        let x_perm = xs.index_select(&perm_t, 0)?;
+        let w_perm = Tensor::from_vec(weights, (n_assign, 1), dev)?;
 
-        for (e, toks) in per_expert.iter().enumerate() {
-            if toks.is_empty() {
+        let mut chunks: Vec<Tensor> = Vec::with_capacity(n_exp);
+        for (e, &(beg, m)) in offsets.iter().enumerate() {
+            if m == 0 {
                 continue;
             }
 
-            let idx: Vec<u32> = toks.iter().map(|(t, _)| *t).collect();
-            let weights: Vec<f32> = toks.iter().map(|(_, w)| *w).collect();
-            let m = idx.len();
-
-            let idx = Tensor::from_vec(idx, m, dev)?;
-            let x_e = xs.index_select(&idx, 0)?;
+            let x_e = x_perm.narrow(0, beg, m)?;
 
             let gate = self.gate[e].forward(&x_e)?.broadcast_add(&self.gate_b[e])?;
             let up = self.up[e].forward(&x_e)?.broadcast_add(&self.up_b[e])?;
@@ -278,10 +287,14 @@ impl Moe {
             let act = ((up + 1.0)? * glu)?;
 
             let y = self.down[e].forward(&act)?.broadcast_add(&self.down_b[e])?;
-
-            let w = Tensor::from_vec(weights, (m, 1), dev)?;
-            out = out.index_add(&idx, &y.broadcast_mul(&w)?, 0)?;
+            chunks.push(y.broadcast_mul(&w_perm.narrow(0, beg, m)?)?);
         }
+
+        let out = Tensor::zeros((b * n, h), DType::F32, dev)?.index_add(
+            &perm_t,
+            &Tensor::cat(&chunks, 0)?,
+            0,
+        )?;
 
         out.reshape((b, n, h))
     }
@@ -375,6 +388,7 @@ impl GgufPrivacyFilter {
                 n_head,
                 n_kv_head,
                 head_dim,
+                window: n_swa / 2,
             };
 
             let split = |t: Tensor| -> Result<Vec<Tensor>> {

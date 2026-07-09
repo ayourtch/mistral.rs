@@ -9,6 +9,7 @@
 mod config;
 mod decode;
 mod gguf;
+mod kernels;
 mod model;
 
 pub use config::{Config, RopeParameters};
