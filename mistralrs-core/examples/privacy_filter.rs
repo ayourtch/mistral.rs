@@ -17,11 +17,12 @@ use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
 
 use mistralrs_core::privacy_filter::{
-    decode, log_softmax, redact, span_range, Config, PrivacyFilter, TagSet,
+    decode, log_softmax, redact, span_range, Config, GgufPrivacyFilter, PrivacyFilter, TagSet,
 };
 
 struct Args {
     model: PathBuf,
+    gguf: Option<PathBuf>,
     text: String,
     budget: usize,
     cpu: bool,
@@ -30,6 +31,7 @@ struct Args {
 
 fn parse_args() -> Result<Args> {
     let mut model = None;
+    let mut gguf = None;
     let mut prompt = None;
     let mut file = None;
     let mut budget = 3072usize;
@@ -40,6 +42,7 @@ fn parse_args() -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--model" | "-m" => model = it.next().map(PathBuf::from),
+            "--gguf" => gguf = it.next().map(PathBuf::from),
             "--prompt" | "-p" => prompt = it.next(),
             "--file" | "-f" => file = it.next().map(PathBuf::from),
             "--budget" => budget = it.next().context("--budget needs a value")?.parse()?,
@@ -56,12 +59,41 @@ fn parse_args() -> Result<Args> {
     };
 
     Ok(Args {
-        model: model.context("--model <hf-snapshot-dir> is required")?,
+        model: model.context("--model <hf-snapshot-dir> is required (holds the tokenizer)")?,
+        gguf,
         text,
         budget,
         cpu,
         dump,
     })
+}
+
+enum Backend {
+    Safetensors(PrivacyFilter),
+    Gguf(GgufPrivacyFilter),
+}
+
+impl Backend {
+    fn device(&self) -> &Device {
+        match self {
+            Self::Safetensors(m) => m.device(),
+            Self::Gguf(m) => m.device(),
+        }
+    }
+
+    fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        Ok(match self {
+            Self::Safetensors(m) => m.forward(ids)?,
+            Self::Gguf(m) => m.forward(ids)?,
+        })
+    }
+
+    fn labels(&self, cfg: &Config) -> Vec<String> {
+        match self {
+            Self::Safetensors(_) => cfg.labels(),
+            Self::Gguf(m) => m.labels().to_vec(),
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -108,11 +140,19 @@ fn main() -> Result<()> {
         eprintln!("{n_tok} tokens, decoding in cores of {core} with a {halo} token halo");
     }
 
-    let weights = args.model.join("model.safetensors");
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &device)? };
-    let model = PrivacyFilter::new(&cfg, vb, core + 2 * halo)?;
+    let max_pos = core + 2 * halo;
+    let model = match &args.gguf {
+        Some(path) => Backend::Gguf(GgufPrivacyFilter::load(path, max_pos, &device)?),
+        None => {
+            let weights = args.model.join("model.safetensors");
+            let vb =
+                unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &device)? };
+            Backend::Safetensors(PrivacyFilter::new(&cfg, vb, max_pos)?)
+        }
+    };
 
-    let n_lab = cfg.num_labels();
+    let labels = model.labels(&cfg);
+    let n_lab = labels.len();
     let mut logp = vec![0f32; n_tok * n_lab];
 
     let mut beg = 0;
@@ -143,7 +183,7 @@ fn main() -> Result<()> {
         fs::write(path, json)?;
     }
 
-    let ts = TagSet::new(&cfg.labels());
+    let ts = TagSet::new(&labels);
     let spans = decode(&logp, n_tok, &ts);
 
     println!("{}", args.text);

@@ -8,8 +8,10 @@
 
 mod config;
 mod decode;
+mod gguf;
 mod model;
 
 pub use config::{Config, RopeParameters};
 pub use decode::{decode, log_softmax, redact, span_range, Label, Span, Tag, TagSet};
+pub use gguf::GgufPrivacyFilter;
 pub use model::PrivacyFilter;
