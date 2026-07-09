@@ -87,6 +87,7 @@ mod paged_attention;
 mod perf_flags;
 mod pipeline;
 mod prefix_cacher;
+pub mod privacy_filter;
 pub mod reasoning_parsers;
 mod request;
 pub mod resource_plan;
