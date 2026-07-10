@@ -32,39 +32,52 @@ pub(super) fn cpu_f32<'a>(
 
 /// Attention over the symmetric `+/-win` band. Exact: entries outside the band are masked to
 /// -inf and contribute `exp(-inf) = 0`, so restricting the tile to reachable keys changes nothing.
+/// `k` and `v` carry `nkv` heads; the kernel indexes them directly instead of materializing
+/// a repeated copy. `mask` is only needed by the non-cpu fallback: the band is implicit here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn banded_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    mask: &Tensor,
+    mask: Option<&Tensor>,
     sinks_t: &Tensor,
     n: usize,
     hh: usize,
+    nkv: usize,
     hd: usize,
     win: usize,
 ) -> Result<Tensor> {
     let dev = q.device();
+    let n_rep = hh / nkv;
 
     // the banded kernel is cpu-only; other devices take the dense candle path
     if !dev.is_cpu() {
-        let att = q.matmul(&k.transpose(2, 3)?.contiguous()?)?;
+        let rep = |t: &Tensor| -> Result<Tensor> {
+            if n_rep == 1 {
+                return t.contiguous();
+            }
+            t.unsqueeze(2)?
+                .expand((1, nkv, n_rep, n, hd))?
+                .reshape((1, hh, n, hd))
+        };
+        let mask = mask.expect("non-cpu attention needs an explicit mask");
+        let att = q.matmul(&rep(k)?.transpose(2, 3)?.contiguous()?)?;
         let att = softmax_with_sinks(&att, sinks_t, Some(mask))?;
-        return att.matmul(v);
+        return att.matmul(&rep(v)?);
     }
 
     let (q_all, _qg) = cpu_f32(q, hh * n * hd)?;
-    let (k_all, _kg) = cpu_f32(k, hh * n * hd)?;
-    let (v_all, _vg) = cpu_f32(v, hh * n * hd)?;
-    let (m_all, _mg) = cpu_f32(mask, n * n)?;
+    let (k_all, _kg) = cpu_f32(k, nkv * n * hd)?;
+    let (v_all, _vg) = cpu_f32(v, nkv * n * hd)?;
     let sinks = sinks_t.to_vec1::<f32>()?;
 
     let heads: Vec<Vec<f32>> = (0..hh)
         .into_par_iter()
         .map(|head| {
+            let kvh = head / n_rep;
             let qh = &q_all[head * n * hd..(head + 1) * n * hd];
-            let kh = &k_all[head * n * hd..(head + 1) * n * hd];
-            let vh = &v_all[head * n * hd..(head + 1) * n * hd];
+            let kh = &k_all[kvh * n * hd..(kvh + 1) * n * hd];
+            let vh = &v_all[kvh * n * hd..(kvh + 1) * n * hd];
             let sink = sinks[head];
             let mut o = vec![0f32; n * hd];
 
@@ -103,24 +116,32 @@ pub(super) fn banded_attention(
                 for i in 0..t {
                     let ri = r0 + i;
                     let row = &mut sc[i * w..(i + 1) * w];
-                    let mrow = &m_all[ri * n + c0..ri * n + c0 + w];
+
+                    // this row only reaches keys within +/-win, the rest are masked to zero
+                    let lo = ri.saturating_sub(win).max(c0) - c0;
+                    let hi = (ri + win + 1).min(c1) - c0;
+
                     let mut mx = sink;
-                    for j in 0..w {
-                        let z = row[j] + mrow[j];
-                        row[j] = z;
-                        if z > mx {
-                            mx = z;
+                    for z in row[lo..hi].iter() {
+                        if *z > mx {
+                            mx = *z;
                         }
                     }
                     let mut sum = (sink - mx).exp();
-                    for z in row.iter_mut() {
+                    for z in row[lo..hi].iter_mut() {
                         let e = (*z - mx).exp();
                         *z = e;
                         sum += e;
                     }
                     let inv = 1.0 / sum;
-                    for z in row.iter_mut() {
+                    for z in row[..lo].iter_mut() {
+                        *z = 0.0;
+                    }
+                    for z in row[lo..hi].iter_mut() {
                         *z *= inv;
+                    }
+                    for z in row[hi..].iter_mut() {
+                        *z = 0.0;
                     }
                 }
 
@@ -206,4 +227,37 @@ pub(super) fn route_top_k(
     }
 
     per_expert
+}
+
+/// Interleaved rope with the attention scale folded in, in one pass over `[1, heads, n, hd]`.
+/// The candle op chain allocates about eight intermediates of the same size.
+pub(super) fn rope_scale(
+    x: &Tensor,
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    heads: usize,
+    hd: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let (x_all, _g) = cpu_f32(x, heads * n * hd)?;
+    let half = hd / 2;
+
+    let mut out = vec![0f32; heads * n * hd];
+    out.par_chunks_mut(n * hd)
+        .enumerate()
+        .for_each(|(head, dst)| {
+            let src = &x_all[head * n * hd..(head + 1) * n * hd];
+            for p in 0..n {
+                let (s, d) = (&src[p * hd..(p + 1) * hd], &mut dst[p * hd..(p + 1) * hd]);
+                for i in 0..half {
+                    let (c, sn) = (cos[p * half + i], sin[p * half + i]);
+                    let (x0, x1) = (s[2 * i], s[2 * i + 1]);
+                    d[2 * i] = (x0 * c - x1 * sn) * scale;
+                    d[2 * i + 1] = (x1 * c + x0 * sn) * scale;
+                }
+            }
+        });
+
+    Tensor::from_vec(out, (1, heads, n, hd), x.device())
 }

@@ -171,15 +171,7 @@ struct Attention {
 }
 
 impl Attention {
-    fn repeat_kv(&self, xs: Tensor) -> Result<Tensor> {
-        let n_rep = self.n_head / self.n_kv_head;
-        let (b, nkv, n, hd) = xs.dims4()?;
-        xs.unsqueeze(2)?
-            .expand((b, nkv, n_rep, n, hd))?
-            .reshape((b, nkv * n_rep, n, hd))
-    }
-
-    fn forward(&self, xs: &Tensor, mask: &Tensor, rotary: &Rotary) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, mask: Option<&Tensor>, rotary: &Rotary) -> Result<Tensor> {
         let (b, n, _) = xs.dims3()?;
 
         let proj = |m: &QMatMul, bias: &Tensor, heads: usize| -> Result<Tensor> {
@@ -201,9 +193,6 @@ impl Attention {
         let q = (q * scale)?;
         let k = (k * scale)?;
 
-        let k = self.repeat_kv(k)?.contiguous()?;
-        let v = self.repeat_kv(v)?.contiguous()?;
-
         let out = kernels::banded_attention(
             &q,
             &k,
@@ -212,6 +201,7 @@ impl Attention {
             &self.sinks,
             n,
             self.n_head,
+            self.n_kv_head,
             self.head_dim,
             self.window,
         )?
@@ -308,7 +298,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn forward(&self, xs: &Tensor, mask: &Tensor, rotary: &Rotary) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, mask: Option<&Tensor>, rotary: &Rotary) -> Result<Tensor> {
         let residual = xs;
         let xs = self.input_norm.forward(xs)?;
         let xs = (self.attn.forward(&xs, mask, rotary)? + residual)?;
@@ -456,13 +446,21 @@ impl GgufPrivacyFilter {
         let mut xs = self.embed.index_select(&ids, 0)?.unsqueeze(0)?;
         let n = xs.dim(1)?;
 
-        // make_swa_mask keeps abs(i - j) < sliding_window, and the model wants <=
-        let mask =
-            BidirectionalMasker.make_sliding_mask(input_ids, xs.dtype(), self.half_window + 1)?;
-        let mask = mask.reshape((1, 1, n, n))?;
+        // the cpu kernel derives the band from the row index; only the dense fallback needs a mask
+        let mask = if xs.device().is_cpu() {
+            None
+        } else {
+            // make_swa_mask keeps abs(i - j) < sliding_window, and the model wants <=
+            let m = BidirectionalMasker.make_sliding_mask(
+                input_ids,
+                xs.dtype(),
+                self.half_window + 1,
+            )?;
+            Some(m.reshape((1, 1, n, n))?)
+        };
 
         for layer in &self.layers {
-            xs = layer.forward(&xs, &mask, &self.rotary)?;
+            xs = layer.forward(&xs, mask.as_ref(), &self.rotary)?;
         }
 
         let xs = self.norm.forward(&xs)?;

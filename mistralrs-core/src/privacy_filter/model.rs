@@ -39,6 +39,8 @@ impl RmsNorm {
 struct Rotary {
     cos: Tensor,
     sin: Tensor,
+    cos_v: Vec<f32>,
+    sin_v: Vec<f32>,
 }
 
 impl Rotary {
@@ -89,9 +91,22 @@ impl Rotary {
             .reshape((max_pos, 1))?;
         let freqs = t.matmul(&inv_freq)?;
 
+        let cos = (freqs.cos()? * attn_scale)?;
+        let sin = (freqs.sin()? * attn_scale)?;
+        let (cos_v, sin_v) = if dev.is_cpu() {
+            (
+                cos.flatten_all()?.to_vec1::<f32>()?,
+                sin.flatten_all()?.to_vec1::<f32>()?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         Ok(Self {
-            cos: (freqs.cos()? * attn_scale)?,
-            sin: (freqs.sin()? * attn_scale)?,
+            cos,
+            sin,
+            cos_v,
+            sin_v,
         })
     }
 
@@ -144,18 +159,7 @@ impl Attention {
         })
     }
 
-    fn repeat_kv(&self, xs: Tensor) -> Result<Tensor> {
-        let n_rep = self.n_head / self.n_kv_head;
-        if n_rep == 1 {
-            return Ok(xs);
-        }
-        let (b, nkv, n, hd) = xs.dims4()?;
-        xs.unsqueeze(2)?
-            .expand((b, nkv, n_rep, n, hd))?
-            .reshape((b, nkv * n_rep, n, hd))
-    }
-
-    fn forward(&self, xs: &Tensor, mask: &Tensor, rotary: &Rotary) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, mask: Option<&Tensor>, rotary: &Rotary) -> Result<Tensor> {
         let (b, n, _) = xs.dims3()?;
 
         let reshape = |t: Tensor, heads: usize| -> Result<Tensor> {
@@ -168,16 +172,21 @@ impl Attention {
         let k = reshape(self.k.forward(xs)?, self.n_kv_head)?;
         let v = reshape(self.v.forward(xs)?, self.n_kv_head)?;
 
-        let q = rotary.apply(&q, n)?;
-        let k = rotary.apply(&k, n)?;
-
         // the scale is applied to q and k separately, which nets the usual 1/sqrt(head_dim)
         let scale = (self.head_dim as f64).powf(-0.25);
-        let q = (q * scale)?;
-        let k = (k * scale)?;
-
-        let k = self.repeat_kv(k)?.contiguous()?;
-        let v = self.repeat_kv(v)?.contiguous()?;
+        let (q, k) = if xs.device().is_cpu() {
+            let hd = self.head_dim;
+            let f = scale as f32;
+            (
+                kernels::rope_scale(&q, &rotary.cos_v, &rotary.sin_v, n, self.n_head, hd, f)?,
+                kernels::rope_scale(&k, &rotary.cos_v, &rotary.sin_v, n, self.n_kv_head, hd, f)?,
+            )
+        } else {
+            (
+                (rotary.apply(&q, n)? * scale)?,
+                (rotary.apply(&k, n)? * scale)?,
+            )
+        };
 
         let out = kernels::banded_attention(
             &q,
@@ -187,6 +196,7 @@ impl Attention {
             &self.sinks,
             n,
             self.n_head,
+            self.n_kv_head,
             self.head_dim,
             self.window,
         )?;
@@ -430,7 +440,7 @@ impl Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor, mask: &Tensor, rotary: &Rotary) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, mask: Option<&Tensor>, rotary: &Rotary) -> Result<Tensor> {
         let residual = xs;
         let xs = self.input_norm.forward(xs)?;
         let xs = (self.attn.forward(&xs, mask, rotary)? + residual)?;
@@ -480,16 +490,21 @@ impl PrivacyFilter {
         let mut xs = self.embed.forward(input_ids)?;
         let n = xs.dim(1)?;
 
-        // make_swa_mask keeps abs(i - j) < sliding_window, and the model wants <=, so add one
-        let mask = BidirectionalMasker.make_sliding_mask(
-            input_ids,
-            xs.dtype(),
-            self.sliding_window + 1,
-        )?;
-        let mask = mask.reshape((1, 1, n, n))?;
+        // the cpu kernel derives the band from the row index; only the dense fallback needs a mask
+        let mask = if xs.device().is_cpu() {
+            None
+        } else {
+            // make_swa_mask keeps abs(i - j) < sliding_window, and the model wants <=, so add one
+            let m = BidirectionalMasker.make_sliding_mask(
+                input_ids,
+                xs.dtype(),
+                self.sliding_window + 1,
+            )?;
+            Some(m.reshape((1, 1, n, n))?)
+        };
 
         for layer in &self.layers {
-            xs = layer.forward(&xs, &mask, &self.rotary)?;
+            xs = layer.forward(&xs, mask.as_ref(), &self.rotary)?;
         }
 
         let xs = self.norm.forward(&xs)?;
