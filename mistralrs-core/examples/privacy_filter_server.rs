@@ -1,16 +1,22 @@
 //! A small web UI over openai/privacy-filter: paste text, get the PII highlighted and redacted.
 //!
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- \
-//!       --model <hf-snapshot-dir> [--gguf <file.gguf>] [--port 8080]
+//!       --model <hf-snapshot-dir> [--gguf <file.gguf>] [--host 0.0.0.0] [--port 8080] \
+//!       [--token SECRET] [--max-body 1048576] [--timeout 30] [--max-conns 64]
 //!
-//! The model runs on the CPU and each forward pass already saturates the rayon pool, so
-//! connections are served one at a time. Set RAYON_NUM_THREADS to cap the thread count.
+//! Defaults to 127.0.0.1. Pass --host to expose it, and --token to require
+//! `Authorization: Bearer SECRET`. There is still no TLS: put it behind a reverse proxy.
+//!
+//! A forward pass already saturates the rayon pool, so inference is serialized behind a mutex;
+//! connections are handled on their own threads so a slow client cannot stall the model.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{bail, Context, Result};
@@ -24,6 +30,10 @@ use mistralrs_core::privacy_filter::{
 /// Longest document we will accept, in tokens. The attention band makes memory linear, but a
 /// chunk still has to fit one forward pass.
 const MAX_TOKENS: usize = 65536;
+
+/// A request line plus headers never legitimately needs more than this.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINES: usize = 64;
 
 /// Detected spans plus the tokenizer's byte offsets, which map them back onto the input.
 type Analysis = (Vec<Span>, Vec<(usize, usize)>);
@@ -56,13 +66,22 @@ impl Backend {
     }
 }
 
+struct Limits {
+    max_body: usize,
+    timeout: Duration,
+    max_conns: usize,
+    token: Option<String>,
+}
+
 struct App {
-    model: Backend,
+    /// serialized: one forward pass already uses every core
+    model: Mutex<Backend>,
     tokenizer: Tokenizer,
     tagset: TagSet,
     n_lab: usize,
     halo: usize,
     core: usize,
+    limits: Limits,
 }
 
 impl App {
@@ -98,9 +117,12 @@ impl App {
             let lo = beg.saturating_sub(halo);
             let hi = (end + halo).min(n_tok);
 
-            let chunk = Tensor::new(&ids[lo..hi], self.model.device())?.unsqueeze(0)?;
-            let out = self
+            let model = self
                 .model
+                .lock()
+                .map_err(|_| anyhow::anyhow!("model poisoned"))?;
+            let chunk = Tensor::new(&ids[lo..hi], model.device())?.unsqueeze(0)?;
+            let out = model
                 .forward(&chunk)?
                 .to_dtype(DType::F32)?
                 .to_vec2::<f32>()?;
@@ -284,47 +306,207 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\
+         X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn respond_text(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
 
-fn handle(app: &App, stream: &mut TcpStream) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn err_page(status: &str, msg: &str) -> String {
+    page(&format!(
+        "<h1>{}</h1><p>{}</p>",
+        html_escape(status),
+        html_escape(msg)
+    ))
+}
 
+/// Compares without an early exit, so the response time does not leak the token prefix.
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// Reads the request line and headers under a byte and line budget, so a peer cannot make us
+/// buffer forever. Returns (method, path, content_length, authorized, expects_continue).
+fn read_head(
+    reader: &mut BufReader<TcpStream>,
+    app: &App,
+) -> Result<(String, String, usize, bool, bool)> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
-        return Ok(());
+        bail!("empty request");
     }
+    if line.len() > MAX_HEADER_BYTES {
+        bail!("request line too long");
+    }
+
     let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
 
     let mut len = 0usize;
+    let mut seen = 0usize;
+    let mut budget = MAX_HEADER_BYTES;
+    let mut authorized = app.limits.token.is_none();
+    let mut expect_continue = false;
+
     loop {
+        seen += 1;
+        if seen > MAX_HEADER_LINES {
+            bail!("too many headers");
+        }
         let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
+        let n = reader.read_line(&mut h)?;
+        if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
-        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+        budget = budget.saturating_sub(n);
+        if budget == 0 {
+            bail!("headers too large");
+        }
+
+        let lower = h.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
             len = v.trim().parse().unwrap_or(0);
+        } else if lower.starts_with("transfer-encoding:") {
+            bail!("chunked bodies are not supported");
+        } else if lower.starts_with("expect:") && lower.contains("100-continue") {
+            expect_continue = true;
+        } else if let (Some(want), Some(v)) =
+            (&app.limits.token, h.get(..).and_then(|x| x.split_once(':')))
+        {
+            if v.0.eq_ignore_ascii_case("authorization") {
+                authorized =
+                    v.1.trim()
+                        .strip_prefix("Bearer ")
+                        .map(str::trim)
+                        .is_some_and(|got| ct_eq(got, want));
+            }
         }
     }
 
-    if method != "POST" {
-        return Ok(respond(stream, "200 OK", &page(&form("")))?);
+    Ok((method, path, len, authorized, expect_continue))
+}
+
+fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
+    stream.set_read_timeout(Some(app.limits.timeout))?;
+    stream.set_write_timeout(Some(app.limits.timeout))?;
+    stream.set_nodelay(true).ok();
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (method, path, len, authorized, expect_continue) = match read_head(&mut reader, app) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{peer}: bad request: {e}");
+            return Ok(respond(
+                stream,
+                "400 Bad Request",
+                &err_page("400 Bad Request", &e.to_string()),
+            )?);
+        }
+    };
+
+    if !authorized {
+        return Ok(respond(
+            stream,
+            "401 Unauthorized",
+            &err_page("401 Unauthorized", "missing or wrong bearer token"),
+        )?);
+    }
+
+    let path = path.split('?').next().unwrap_or("/");
+    if path == "/healthz" {
+        return Ok(respond_text(stream, "200 OK", "ok\n")?);
+    }
+    if path != "/" {
+        return Ok(respond(
+            stream,
+            "404 Not Found",
+            &err_page("404 Not Found", path),
+        )?);
+    }
+
+    match method.as_str() {
+        "GET" => return Ok(respond(stream, "200 OK", &page(&form("")))?),
+        // a HEAD response carries the headers of the GET but no body
+        "HEAD" => {
+            let body = page(&form(""));
+            return Ok(write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?);
+        }
+        "POST" => {}
+        _ => {
+            return Ok(respond(
+                stream,
+                "405 Method Not Allowed",
+                &err_page("405 Method Not Allowed", &method),
+            )?)
+        }
+    }
+
+    if len > app.limits.max_body {
+        // say so before reading, so we never allocate the body
+        return Ok(respond(
+            stream,
+            "413 Payload Too Large",
+            &err_page(
+                "413 Payload Too Large",
+                &format!("body is {len} bytes, limit is {}", app.limits.max_body),
+            ),
+        )?);
+    }
+
+    if expect_continue {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
 
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    let text = form_decode(std::str::from_utf8(&body)?, "text").unwrap_or_default();
+    if reader.read_exact(&mut body).is_err() {
+        return Ok(respond(
+            stream,
+            "400 Bad Request",
+            &err_page("400 Bad Request", "short body"),
+        )?);
+    }
+    let text = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|b| form_decode(b, "text"))
+        .unwrap_or_default();
 
     let t = Instant::now();
     match app.analyze(&text) {
         Ok((spans, offsets)) => {
-            let html = render(app, &text, &spans, &offsets, t.elapsed().as_secs_f64());
+            let secs = t.elapsed().as_secs_f64();
+            // never log the submitted text: it is exactly what the user asked us to keep private
+            eprintln!(
+                "{peer}: {} bytes, {} spans, {secs:.2}s",
+                text.len(),
+                spans.len()
+            );
+            let html = render(app, &text, &spans, &offsets, secs);
             respond(stream, "200 OK", &html)?;
         }
         Err(e) => {
+            eprintln!("{peer}: rejected: {e}");
             let html = page(&format!(
                 "{}<p><b>Error:</b> {}</p>",
                 form(&text),
@@ -339,16 +521,26 @@ fn handle(app: &App, stream: &mut TcpStream) -> Result<()> {
 fn main() -> Result<()> {
     let mut model_dir = None;
     let mut gguf: Option<PathBuf> = None;
+    let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut budget = 3072usize;
+    let mut max_body = 1024 * 1024usize;
+    let mut timeout = 30u64;
+    let mut max_conns = 64usize;
+    let mut token: Option<String> = std::env::var("PF_TOKEN").ok();
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--model" | "-m" => model_dir = it.next().map(PathBuf::from),
             "--gguf" => gguf = it.next().map(PathBuf::from),
+            "--host" => host = it.next().context("--host needs a value")?,
             "--port" => port = it.next().context("--port needs a value")?.parse()?,
             "--budget" => budget = it.next().context("--budget needs a value")?.parse()?,
+            "--max-body" => max_body = it.next().context("--max-body needs a value")?.parse()?,
+            "--timeout" => timeout = it.next().context("--timeout needs a value")?.parse()?,
+            "--max-conns" => max_conns = it.next().context("--max-conns needs a value")?.parse()?,
+            "--token" => token = it.next(),
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -377,25 +569,36 @@ fn main() -> Result<()> {
     };
 
     let labels = model.labels(&cfg);
-    let app = App {
+    let app = Arc::new(App {
         n_lab: labels.len(),
         tagset: TagSet::new(&labels),
-        model,
+        model: Mutex::new(model),
         tokenizer,
         halo,
         core,
-    };
+        limits: Limits {
+            max_body,
+            timeout: Duration::from_secs(timeout),
+            max_conns,
+            token,
+        },
+    });
 
     eprintln!(
         "loaded in {:.1}s, {} rayon threads, cores of {core} with a {halo} token halo",
         t.elapsed().as_secs_f64(),
         rayon::current_num_threads()
     );
-    eprintln!("listening on http://127.0.0.1:{port}");
 
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind((host.as_str(), port))?;
+    eprintln!("listening on http://{host}:{port}");
+    if host != "127.0.0.1" && host != "localhost" && app.limits.token.is_none() {
+        eprintln!("warning: bound to {host} without --token, and there is no TLS here");
+    }
+
+    let inflight = Arc::new(AtomicUsize::new(0));
+
     for stream in listener.incoming() {
-        // a forward pass already uses every core, so requests are served one at a time
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
@@ -403,12 +606,36 @@ fn main() -> Result<()> {
                 continue;
             }
         };
-        if let Err(e) = handle(&app, &mut stream) {
-            eprintln!("request: {e}");
+        let peer = stream
+            .peer_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+
+        if inflight.load(Ordering::Relaxed) >= app.limits.max_conns {
+            let _ = respond(
+                &mut stream,
+                "503 Service Unavailable",
+                &err_page("503 Service Unavailable", "too many connections"),
+            );
+            continue;
         }
-        let _ = stream.flush();
-        drop(stream);
-        thread::yield_now();
+
+        let app = Arc::clone(&app);
+        let inflight = Arc::clone(&inflight);
+        inflight.fetch_add(1, Ordering::Relaxed);
+
+        // a panic in one request must not take the server down
+        thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Err(e) = handle(&app, &mut stream, peer) {
+                    eprintln!("{peer}: {e}");
+                }
+                let _ = stream.flush();
+            }));
+            if r.is_err() {
+                eprintln!("{peer}: handler panicked");
+            }
+            inflight.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 
     Ok(())
