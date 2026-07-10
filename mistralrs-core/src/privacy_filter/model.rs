@@ -13,6 +13,10 @@ use super::config::Config;
 const SWIGLU_ALPHA: f64 = 1.702;
 const SWIGLU_LIMIT: f64 = 7.0;
 
+// expert load is heavily skewed (median 4 tokens, max ~700), so split big experts into
+// row blocks; otherwise one long task sets the makespan for the whole layer
+const EXPERT_ROW_BLOCK: usize = 128;
+
 struct RmsNorm {
     weight: Tensor,
     eps: f64,
@@ -314,15 +318,24 @@ impl Moe {
         let (dn_all, _dg) = cpu_f32(&self.down, self.n_exp * inter * h)?;
         let (dnb_all, _dbg) = cpu_f32(&self.down_bias, self.n_exp * h)?;
 
-        // one output buffer per expert, computed in parallel; each expert's gemms run single-threaded
-        let results: Vec<(usize, Vec<f32>)> = per_expert
+        // one task per expert row-block; each task's gemms run single-threaded, tasks run in parallel
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        for (e, toks) in per_expert.iter().enumerate() {
+            let mut off = 0;
+            while off < toks.len() {
+                let len = EXPERT_ROW_BLOCK.min(toks.len() - off);
+                tasks.push((e, off, len));
+                off += len;
+            }
+        }
+
+        let results: Vec<Vec<f32>> = tasks
             .par_iter()
-            .enumerate()
-            .filter(|(_, toks)| !toks.is_empty())
-            .map(|(e, toks)| {
-                let m = toks.len();
+            .map(|&(e, off, m)| {
+                let toks = &per_expert[e][off..off + m];
                 let gu_w = &gu_all[e * h * 2 * inter..];
                 let dn_w = &dn_all[e * inter * h..];
+
                 let mut a = vec![0f32; m * h];
                 for (r, (tok, _)) in toks.iter().enumerate() {
                     let t = *tok as usize;
@@ -400,14 +413,14 @@ impl Moe {
                         row[j] = (row[j] + db[j]) * w;
                     }
                 }
-                (e, y)
+                y
             })
             .collect();
 
-        // deterministic accumulation: ascending expert order (collect preserves input order), tokens ascending
+        // deterministic accumulation: tasks are in ascending expert then ascending row order
         let mut out = vec![0f32; b * n * h];
-        for (e, y) in &results {
-            for (r, (tok, _)) in per_expert[*e].iter().enumerate() {
+        for ((e, off, m), y) in tasks.iter().zip(&results) {
+            for (r, (tok, _)) in per_expert[*e][*off..*off + *m].iter().enumerate() {
                 let t = *tok as usize;
                 let dst = &mut out[t * h..(t + 1) * h];
                 for (d, s) in dst.iter_mut().zip(&y[r * h..(r + 1) * h]) {
