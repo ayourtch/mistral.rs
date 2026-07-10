@@ -38,28 +38,44 @@ pub fn pseudonymize(
     text: &str,
     ts: &TagSet,
 ) -> Pseudonymized {
-    let mut out = String::with_capacity(text.len());
+    let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
     let mut pos = 0;
-    let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
-    let mut per_type = vec![0usize; ts.types.len()];
-    let mut entities: Vec<Entity> = Vec::new();
-
     for sp in spans {
         let (beg, end) = span_range(sp, offsets, text);
+        if beg < pos {
+            continue;
+        }
+        ranges.push((beg, end, ts.types[sp.ty].as_str()));
+        pos = end;
+    }
+    pseudonymize_ranges(&ranges, text)
+}
+
+/// Pseudonymize from explicit byte ranges each tagged with a type name. Ranges must be sorted by
+/// `begin` and non-overlapping; an overlap is skipped. This lets a caller merge detectors (the
+/// model plus, say, the Belgian checksum pass) into one span list before placeholders are assigned.
+pub fn pseudonymize_ranges(ranges: &[(usize, usize, &str)], text: &str) -> Pseudonymized {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut per_type: HashMap<&str, usize> = HashMap::new();
+    let mut entities: Vec<Entity> = Vec::new();
+
+    for &(beg, end, ty) in ranges {
         if beg < pos {
             continue;
         }
         let surface = &text[beg..end];
         out.push_str(&text[pos..beg]);
 
-        let idx = *seen.entry((sp.ty, surface)).or_insert_with(|| {
-            per_type[sp.ty] += 1;
-            let ty = &ts.types[sp.ty];
-            let placeholder = format!("{OPEN}{}_{}{CLOSE}", ty.to_uppercase(), per_type[sp.ty]);
+        let idx = *seen.entry((ty, surface)).or_insert_with(|| {
+            let c = per_type.entry(ty).or_insert(0);
+            *c += 1;
+            let placeholder = format!("{OPEN}{}_{}{CLOSE}", ty.to_uppercase(), *c);
             entities.push(Entity {
                 placeholder,
                 original: surface.to_string(),
-                ty: ty.clone(),
+                ty: ty.to_string(),
             });
             entities.len() - 1
         });

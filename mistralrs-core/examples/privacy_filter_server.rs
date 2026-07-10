@@ -47,8 +47,8 @@ use clap::Parser;
 use tokenizers::Tokenizer;
 
 use mistralrs_core::privacy_filter::{
-    decode, log_softmax, mapping_json, pseudonymize, restore, span_range, Config,
-    GgufPrivacyFilter, PrivacyFilter, Pseudonymized, Span, TagSet,
+    decode, detect_belgian, log_softmax, mapping_json, pseudonymize, pseudonymize_ranges, restore,
+    span_range, Config, GgufPrivacyFilter, PrivacyFilter, Pseudonymized, Span, TagSet,
 };
 
 /// Longest document we will accept, in tokens. The attention band makes memory linear, but a
@@ -104,6 +104,11 @@ struct Args {
     /// redacted text.
     #[arg(long)]
     json: bool,
+
+    /// Disable the Belgian checksum pass (NISS/IBAN/BTW), which is on by default and overlays the
+    /// model with correctly-typed, validated spans.
+    #[arg(long)]
+    no_be_ids: bool,
 }
 
 /// GET / in --json mode, since a browser pointed at the service should learn how to call it.
@@ -184,6 +189,7 @@ struct App {
     core: usize,
     limits: Limits,
     json: bool,
+    be_ids: bool,
 }
 
 impl App {
@@ -723,6 +729,37 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
 
 /// Detect PII, then replace each entity with its placeholder. Serves the three-part obfuscation
 /// result: the obfuscated text, the mapping to keep, and the instruction for the LLM.
+/// Model detections, optionally overlaid with the Belgian checksum pass. A Belgian span wins over
+/// any model span it overlaps, so a NISS reads as be_national_number instead of a mistyped phone,
+/// and validated formats the model misses (French-context VAT) still get redacted.
+fn obfuscate(app: &App, text: &str, spans: &[Span], offsets: &[(usize, usize)]) -> Pseudonymized {
+    if !app.be_ids {
+        return pseudonymize(spans, offsets, text, &app.tagset);
+    }
+
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut pos = 0;
+    for sp in spans {
+        let (beg, end) = span_range(sp, offsets, text);
+        if beg < pos {
+            continue;
+        }
+        ranges.push((beg, end, app.tagset.types[sp.ty].clone()));
+        pos = end;
+    }
+
+    let be = detect_belgian(text);
+    ranges.retain(|(b, e, _)| !be.iter().any(|s| s.begin < *e && s.end > *b));
+    ranges.extend(be.into_iter().map(|s| (s.begin, s.end, s.kind.to_string())));
+    ranges.sort_by_key(|&(b, _, _)| b);
+
+    let refs: Vec<(usize, usize, &str)> = ranges
+        .iter()
+        .map(|(b, e, t)| (*b, *e, t.as_str()))
+        .collect();
+    pseudonymize_ranges(&refs, text)
+}
+
 fn handle_obfuscate(
     app: &App,
     stream: &mut TcpStream,
@@ -745,7 +782,7 @@ fn handle_obfuscate(
     match app.analyze(&text) {
         Ok((spans, offsets)) => {
             let secs = t.elapsed().as_secs_f64();
-            let p = pseudonymize(&spans, &offsets, &text, &app.tagset);
+            let p = obfuscate(app, &text, &spans, &offsets);
             // never log the submitted text: it is exactly what the user asked us to keep private
             eprintln!(
                 "{peer}: obfuscate {} bytes, {} entities, {secs:.2}s",
@@ -866,6 +903,7 @@ fn main() -> Result<()> {
         halo,
         core,
         json: args.json,
+        be_ids: !args.no_be_ids,
         limits: Limits {
             max_body: args.max_body,
             timeout: Duration::from_secs(args.timeout),
