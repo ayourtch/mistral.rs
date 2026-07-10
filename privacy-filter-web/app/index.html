@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>privacy-filter - local PII anonymizer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{
+  --bg:#f2f4f7; --surface:#fff; --ink:#14171c; --muted:#5b6472; --faint:#8994a3;
+  --line:#e2e5ea; --accent:#1f4fd8; --accent-wash:#eaefff; --good:#1f9d61; --crit:#d1453b;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
+@media(prefers-color-scheme:dark){:root{
+  --bg:#0d1015; --surface:#161a21; --ink:#e7eaef; --muted:#9aa4b2; --faint:#6b7480;
+  --line:#252b35; --accent:#7aa0ff; --accent-wash:#18203a; --good:#43d089; --crit:#ff6f63;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.55}
+.wrap{max-width:60rem;margin:0 auto;padding:clamp(1rem,3vw,2.2rem) 1.1rem 4rem}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.6rem 1rem;margin-bottom:.2rem}
+h1{font-size:1.7rem;font-weight:800;letter-spacing:-.02em;margin:0}
+.sub{color:var(--muted);font-size:.95rem;margin:.1rem 0 1.1rem;max-width:52ch}
+.chip{font-family:var(--mono);font-size:.7rem;letter-spacing:.06em;padding:.2rem .55rem;border-radius:99px;
+  border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.chip.on{color:var(--good);border-color:color-mix(in srgb,var(--good) 45%,transparent)}
+.chip.err{color:var(--crit);border-color:color-mix(in srgb,var(--crit) 45%,transparent)}
+.tabs{display:flex;gap:.3rem;margin-bottom:1rem;border-bottom:1px solid var(--line)}
+.tab{font:inherit;font-weight:600;background:none;border:0;border-bottom:2px solid transparent;
+  color:var(--muted);padding:.5rem .8rem;cursor:pointer}
+.tab[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+label{display:block;font-family:var(--mono);font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--muted);margin:1rem 0 .3rem}
+textarea{width:100%;font:14px/1.6 var(--mono);padding:.7rem .8rem;border:1px solid var(--line);
+  border-radius:10px;background:var(--surface);color:var(--ink);resize:vertical}
+textarea#in,textarea#robf{min-height:8rem}
+textarea[readonly]{min-height:3rem;background:color-mix(in srgb,var(--accent-wash) 55%,var(--surface))}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:.7rem;margin-top:.8rem}
+button.go{font:inherit;font-weight:650;background:var(--accent);color:#fff;border:0;border-radius:8px;
+  padding:.55rem 1.2rem;cursor:pointer}
+button.go:disabled{opacity:.5;cursor:not-allowed}
+.check{display:flex;align-items:center;gap:.35rem;color:var(--muted);font-size:.9rem;text-transform:none;
+  letter-spacing:0;font-family:var(--sans);margin:0}
+.mini{font:inherit;font-size:.78rem;color:var(--accent);background:none;border:1px solid var(--line);
+  border-radius:6px;padding:.15rem .5rem;cursor:pointer}
+.labrow{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.labrow label{margin-bottom:.1rem}
+.hint{color:var(--faint);font-size:.8rem;font-family:var(--sans);text-transform:none;letter-spacing:0}
+table{border-collapse:collapse;width:100%;margin-top:.5rem;font-size:.88rem}
+th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line)}
+th{font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+td.tk{font-family:var(--mono);color:var(--accent);white-space:nowrap}
+.hidden{display:none}
+.err-banner{background:color-mix(in srgb,var(--crit) 14%,var(--surface));border:1px solid var(--crit);
+  color:var(--crit);border-radius:10px;padding:.7rem .9rem;margin:1rem 0;font-size:.9rem}
+#overlay{position:fixed;inset:0;background:color-mix(in srgb,var(--bg) 88%,transparent);
+  backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;z-index:10}
+.load{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:1.6rem 1.8rem;
+  max-width:24rem;text-align:center}
+.load h2{margin:.2rem 0 .4rem;font-size:1.1rem}
+.load p{color:var(--muted);font-size:.9rem;margin:.2rem 0}
+.bar{height:.5rem;background:var(--line);border-radius:99px;overflow:hidden;margin:.9rem 0 .3rem}
+.bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.foot{margin-top:2.5rem;color:var(--faint);font-size:.78rem;font-family:var(--mono)}
+.foot a{color:var(--faint)}
+</style>
+</head>
+<body>
+<div id="overlay">
+  <div class="load">
+    <h2 id="ltitle">Loading model</h2>
+    <p id="lmsg">Starting the in-browser engine...</p>
+    <div class="bar"><i id="lbar"></i></div>
+    <p class="hint" id="lpct">This is a one-time download, then it is cached.</p>
+  </div>
+</div>
+
+<div class="wrap">
+  <header>
+    <h1>privacy-filter</h1>
+    <span class="chip" id="status">loading</span>
+  </header>
+  <p class="sub">De-identify text before sending it to a cloud LLM, then restore the reply. Runs
+  entirely in your browser &mdash; nothing is uploaded.</p>
+
+  <div id="errbox"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" id="tab-ob" role="tab" aria-selected="true" onclick="showTab('ob')">Obfuscate</button>
+    <button class="tab" id="tab-re" role="tab" aria-selected="false" onclick="showTab('re')">Restore</button>
+  </div>
+
+  <section id="panel-ob">
+    <label for="in">Text with private information</label>
+    <textarea id="in" placeholder="Paste text that may contain PII..."></textarea>
+    <div class="row">
+      <button class="go" id="btn-ob" disabled onclick="doObfuscate()">Obfuscate</button>
+      <label class="check"><input type="checkbox" id="beids" checked> Belgian ID pass (NISS / IBAN / VAT)</label>
+    </div>
+
+    <div id="ob-out" class="hidden">
+      <div class="labrow"><label for="obf">1 &middot; Obfuscated text &mdash; send this</label>
+        <button class="mini" onclick="copyEl('obf')">Copy</button></div>
+      <textarea id="obf" readonly></textarea>
+
+      <div class="labrow"><label for="map">2 &middot; Mapping &mdash; keep this private</label>
+        <span><button class="mini" onclick="copyEl('map')">Copy</button>
+        <button class="mini" onclick="downloadMap()">Download</button></span></div>
+      <textarea id="map" readonly></textarea>
+
+      <div class="labrow"><label for="instr">3 &middot; Instruction for the LLM</label>
+        <button class="mini" onclick="copyEl('instr')">Copy</button></div>
+      <textarea id="instr" readonly></textarea>
+
+      <table id="ent"><thead><tr><th>placeholder</th><th>type</th><th>original</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="panel-re" class="hidden">
+    <label for="robf">The LLM reply, still holding placeholders</label>
+    <textarea id="robf" placeholder="Paste the reply that still has [[...]] tokens..."></textarea>
+    <label for="rmap">Your saved mapping (JSON)</label>
+    <textarea id="rmap" placeholder='{"[[PRIVATE_PERSON_1]]": "Andrew"}'></textarea>
+    <div class="row"><button class="go" id="btn-re" disabled onclick="doRestore()">Restore</button></div>
+    <div id="re-out" class="hidden">
+      <div class="labrow"><label for="restored">Restored text</label>
+        <button class="mini" onclick="copyEl('restored')">Copy</button></div>
+      <textarea id="restored" readonly></textarea>
+    </div>
+  </section>
+
+  <p class="foot">openai/privacy-filter, q4_0 GGUF, WebAssembly. <a href="./report.html">Findings &amp; benchmarks</a></p>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const worker = new Worker("./worker.js", { type: "module" });
+let ready = false, reqId = 0;
+const pending = new Map();
+
+worker.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === "status") {
+    $("ltitle").textContent = m.stage === "build" ? "Preparing model" : "Downloading model";
+    $("lmsg").textContent = m.stage === "build"
+      ? "Unpacking weights (a few seconds)..."
+      : "Fetching the quantized model...";
+  } else if (m.type === "progress") {
+    const pct = m.total ? Math.round((m.got / m.total) * 100) : 0;
+    $("lbar").style.width = pct + "%";
+    $("lpct").textContent = m.total
+      ? `${(m.got/1e6).toFixed(0)} / ${(m.total/1e6).toFixed(0)} MB (one-time, then cached)`
+      : `${(m.got/1e6).toFixed(0)} MB`;
+  } else if (m.type === "ready") {
+    ready = true;
+    $("overlay").classList.add("hidden");
+    $("status").textContent = "ready · in-browser";
+    $("status").classList.add("on");
+    $("btn-ob").disabled = false; $("btn-re").disabled = false;
+  } else if (m.type === "result") {
+    const p = pending.get(m.id); pending.delete(m.id);
+    if (p) p.resolve(m.data);
+  } else if (m.type === "error") {
+    const p = pending.get(m.id); pending.delete(m.id);
+    if (p) p.reject(new Error(m.error));
+  } else if (m.type === "loaderror") {
+    showError("Could not load the model: " + m.error);
+  }
+};
+
+function call(msg) {
+  return new Promise((resolve, reject) => {
+    const id = ++reqId;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ ...msg, id });
+  });
+}
+function showError(t){ $("errbox").innerHTML = `<div class="err-banner">${t}</div>`;
+  $("overlay").classList.add("hidden"); $("status").textContent="error"; $("status").classList.add("err"); }
+
+window.showTab = (t) => {
+  for (const k of ["ob","re"]) {
+    $("panel-"+k).classList.toggle("hidden", k!==t);
+    $("tab-"+k).setAttribute("aria-selected", String(k===t));
+  }
+};
+window.copyEl = (id) => { navigator.clipboard.writeText($(id).value); };
+window.downloadMap = () => {
+  const blob = new Blob([$("map").value], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "pii-mapping.json"; a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+let lastMapping = "{}";
+window.doObfuscate = async () => {
+  if (!ready) return;
+  const btn = $("btn-ob"); btn.disabled = true; btn.textContent = "Working...";
+  try {
+    const text = $("in").value;
+    const r = await call({ type: "pseudonymize", text, beIds: $("beids").checked });
+    $("obf").value = r.obfuscated;
+    lastMapping = JSON.stringify(r.mapping, null, 2);
+    $("map").value = lastMapping;
+    $("instr").value = r.instruction || "(no PII detected)";
+    const tb = $("ent").querySelector("tbody"); tb.innerHTML = "";
+    for (const e of r.entities) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="tk">${e.placeholder}</td><td>${e.type}</td><td></td>`;
+      tr.children[2].textContent = e.original;
+      tb.appendChild(tr);
+    }
+    $("ent").style.display = r.entities.length ? "" : "none";
+    $("ob-out").classList.remove("hidden");
+  } catch (err) { showError("Obfuscate failed: " + err.message); }
+  btn.disabled = false; btn.textContent = "Obfuscate";
+};
+
+window.doRestore = async () => {
+  if (!ready) return;
+  const btn = $("btn-re"); btn.disabled = true; btn.textContent = "Working...";
+  try {
+    const r = await call({ type: "restore", text: $("robf").value, mapping: $("rmap").value || "{}" });
+    $("restored").value = r;
+    $("re-out").classList.remove("hidden");
+  } catch (err) { showError("Restore failed: " + err.message); }
+  btn.disabled = false; btn.textContent = "Restore";
+};
+</script>
+</body>
+</html>

@@ -20,3 +20,4 @@ out/
 # privacy-filter deploy bundle (generated, do not commit)
 /privacy-filter-web/dist/
 /privacy-filter-web/*.zip
+/privacy-filter-web/wasm/target/
