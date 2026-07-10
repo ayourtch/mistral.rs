@@ -1,4 +1,7 @@
 //! A small web UI over openai/privacy-filter: paste text, get the PII highlighted and redacted.
+//! With --json it serves the same thing as a JSON API instead:
+//!
+//!   curl -sd '{"text":"call me at 555-0134"}' localhost:8080
 //!
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- --help
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- \
@@ -76,6 +79,42 @@ struct Args {
     /// Require `Authorization: Bearer <token>`. Defaults to $PF_TOKEN, else no auth.
     #[arg(long)]
     token: Option<String>,
+
+    /// Serve JSON instead of the HTML UI: POST {"text": "..."} and get back the spans and the
+    /// redacted text.
+    #[arg(long)]
+    json: bool,
+}
+
+/// GET / in --json mode, since a browser pointed at the service should learn how to call it.
+const USAGE_JSON: &str = concat!(
+    r#"{"usage":"POST / with {\"text\": \"...\"}, "#,
+    r#"returns {\"took_secs\", \"redacted\", \"spans\": [{\"type\", \"score\", "#,
+    r#"\"begin\", \"end\", \"text\"}]}. Offsets are byte indices into the request text."}"#,
+    "\n"
+);
+
+#[derive(serde::Deserialize)]
+struct AnalyzeRequest {
+    text: String,
+}
+
+#[derive(serde::Serialize)]
+struct SpanJson<'a> {
+    #[serde(rename = "type")]
+    ty: &'a str,
+    score: f32,
+    /// byte offsets into the request text
+    begin: usize,
+    end: usize,
+    text: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct AnalyzeResponse<'a> {
+    took_secs: f64,
+    redacted: String,
+    spans: Vec<SpanJson<'a>>,
 }
 
 /// Detected spans plus the tokenizer's byte offsets, which map them back onto the input.
@@ -125,6 +164,7 @@ struct App {
     halo: usize,
     core: usize,
     limits: Limits,
+    json: bool,
 }
 
 impl App {
@@ -365,12 +405,64 @@ fn respond_text(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Re
     )
 }
 
+fn respond_json(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 fn err_page(status: &str, msg: &str) -> String {
     page(&format!(
         "<h1>{}</h1><p>{}</p>",
         html_escape(status),
         html_escape(msg)
     ))
+}
+
+fn err_json(msg: &str) -> String {
+    serde_json::json!({ "error": msg }).to_string()
+}
+
+/// Both modes share the status codes; only the body shape differs.
+fn fail(app: &App, stream: &mut TcpStream, status: &str, msg: &str) -> std::io::Result<()> {
+    if app.json {
+        respond_json(stream, status, &err_json(msg))
+    } else {
+        respond(stream, status, &err_page(status, msg))
+    }
+}
+
+fn render_json(
+    app: &App,
+    text: &str,
+    spans: &[Span],
+    offsets: &[(usize, usize)],
+    took: f64,
+) -> String {
+    let redacted = redact(spans, offsets, text, &app.tagset);
+    let spans = spans
+        .iter()
+        .map(|sp| {
+            let (b, e) = snap(text, span_range(sp, offsets, text));
+            SpanJson {
+                ty: &app.tagset.types[sp.ty],
+                score: sp.score,
+                begin: b,
+                end: e,
+                text: &text[b..e],
+            }
+        })
+        .collect();
+
+    let body = AnalyzeResponse {
+        took_secs: took,
+        redacted,
+        spans,
+    };
+    serde_json::to_string(&body).unwrap_or_else(|e| err_json(&e.to_string()))
 }
 
 /// Compares without an early exit, so the response time does not leak the token prefix.
@@ -456,19 +548,16 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{peer}: bad request: {e}");
-            return Ok(respond(
-                stream,
-                "400 Bad Request",
-                &err_page("400 Bad Request", &e.to_string()),
-            )?);
+            return Ok(fail(app, stream, "400 Bad Request", &e.to_string())?);
         }
     };
 
     if !authorized {
-        return Ok(respond(
+        return Ok(fail(
+            app,
             stream,
             "401 Unauthorized",
-            &err_page("401 Unauthorized", "missing or wrong bearer token"),
+            "missing or wrong bearer token",
         )?);
     }
 
@@ -477,44 +566,43 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
         return Ok(respond_text(stream, "200 OK", "ok\n")?);
     }
     if path != "/" {
-        return Ok(respond(
-            stream,
-            "404 Not Found",
-            &err_page("404 Not Found", path),
-        )?);
+        return Ok(fail(app, stream, "404 Not Found", path)?);
     }
 
     match method.as_str() {
-        "GET" => return Ok(respond(stream, "200 OK", &page(&form("")))?),
+        "GET" => {
+            if app.json {
+                respond_json(stream, "200 OK", USAGE_JSON)?;
+            } else {
+                respond(stream, "200 OK", &page(&form("")))?;
+            }
+            return Ok(());
+        }
         // a HEAD response carries the headers of the GET but no body
         "HEAD" => {
-            let body = page(&form(""));
+            let (ctype, body) = if app.json {
+                ("application/json", USAGE_JSON.to_string())
+            } else {
+                ("text/html; charset=utf-8", page(&form("")))
+            };
             return Ok(write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )?);
         }
         "POST" => {}
-        _ => {
-            return Ok(respond(
-                stream,
-                "405 Method Not Allowed",
-                &err_page("405 Method Not Allowed", &method),
-            )?)
-        }
+        _ => return Ok(fail(app, stream, "405 Method Not Allowed", &method)?),
     }
 
     if len > app.limits.max_body {
         // say so before reading, so we never allocate the body
-        return Ok(respond(
+        return Ok(fail(
+            app,
             stream,
             "413 Payload Too Large",
-            &err_page(
-                "413 Payload Too Large",
-                &format!("body is {len} bytes, limit is {}", app.limits.max_body),
-            ),
+            &format!("body is {len} bytes, limit is {}", app.limits.max_body),
         )?);
     }
 
@@ -524,16 +612,20 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
 
     let mut body = vec![0u8; len];
     if reader.read_exact(&mut body).is_err() {
-        return Ok(respond(
-            stream,
-            "400 Bad Request",
-            &err_page("400 Bad Request", "short body"),
-        )?);
+        return Ok(fail(app, stream, "400 Bad Request", "short body")?);
     }
-    let text = std::str::from_utf8(&body)
-        .ok()
-        .and_then(|b| form_decode(b, "text"))
-        .unwrap_or_default();
+
+    let text = if app.json {
+        match serde_json::from_slice::<AnalyzeRequest>(&body) {
+            Ok(r) => r.text,
+            Err(e) => return Ok(fail(app, stream, "400 Bad Request", &e.to_string())?),
+        }
+    } else {
+        std::str::from_utf8(&body)
+            .ok()
+            .and_then(|b| form_decode(b, "text"))
+            .unwrap_or_default()
+    };
 
     let t = Instant::now();
     match app.analyze(&text) {
@@ -545,17 +637,26 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
                 text.len(),
                 spans.len()
             );
-            let html = render(app, &text, &spans, &offsets, secs);
-            respond(stream, "200 OK", &html)?;
+            if app.json {
+                let body = render_json(app, &text, &spans, &offsets, secs);
+                respond_json(stream, "200 OK", &body)?;
+            } else {
+                let html = render(app, &text, &spans, &offsets, secs);
+                respond(stream, "200 OK", &html)?;
+            }
         }
         Err(e) => {
             eprintln!("{peer}: rejected: {e}");
-            let html = page(&format!(
-                "{}<p><b>Error:</b> {}</p>",
-                form(&text),
-                html_escape(&e.to_string())
-            ));
-            respond(stream, "400 Bad Request", &html)?;
+            if app.json {
+                respond_json(stream, "400 Bad Request", &err_json(&e.to_string()))?;
+            } else {
+                let html = page(&format!(
+                    "{}<p><b>Error:</b> {}</p>",
+                    form(&text),
+                    html_escape(&e.to_string())
+                ));
+                respond(stream, "400 Bad Request", &html)?;
+            }
         }
     }
     Ok(())
@@ -597,6 +698,7 @@ fn main() -> Result<()> {
         tokenizer,
         halo,
         core,
+        json: args.json,
         limits: Limits {
             max_body: args.max_body,
             timeout: Duration::from_secs(args.timeout),
@@ -613,7 +715,8 @@ fn main() -> Result<()> {
 
     let (host, port) = (args.host, args.port);
     let listener = TcpListener::bind((host.as_str(), port))?;
-    eprintln!("listening on http://{host}:{port}");
+    let mode = if args.json { "json api" } else { "web ui" };
+    eprintln!("listening on http://{host}:{port} ({mode})");
     if host != "127.0.0.1" && host != "localhost" && app.limits.token.is_none() {
         eprintln!("warning: bound to {host} without --token, and there is no TLS here");
     }
