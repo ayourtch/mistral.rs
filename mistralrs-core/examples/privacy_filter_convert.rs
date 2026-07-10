@@ -36,6 +36,10 @@ struct Args {
     /// Quant for the big matmul weights: f16, q8_0, q4_0, or q5_0
     #[arg(long, default_value = "q4_0")]
     quant: String,
+
+    /// Quant for the token embeddings (default f16). Use q8_0 or q4_0 for a smaller mobile download.
+    #[arg(long, default_value = "f16")]
+    embed_quant: String,
 }
 
 fn parse_quant(s: &str) -> Result<GgmlDType> {
@@ -95,7 +99,7 @@ fn rope_freqs(cfg: &Config) -> (Vec<f32>, f32) {
 fn main() -> Result<()> {
     let args = Args::parse();
     let wq = parse_quant(&args.quant)?;
-    let embed_q = GgmlDType::F16;
+    let embed_q = parse_quant(&args.embed_quant)?;
 
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(
         args.model_dir.join("config.json"),
@@ -307,11 +311,12 @@ fn main() -> Result<()> {
 
     let bytes = std::fs::metadata(&args.out)?.len();
     eprintln!(
-        "wrote {} ({} tensors, {:.0} MB) at quant {} / embed f16",
+        "wrote {} ({} tensors, {:.0} MB) at quant {} / embed {}",
         args.out.display(),
         tensors.len(),
         bytes as f64 / 1e6,
         args.quant,
+        args.embed_quant,
     );
     Ok(())
 }

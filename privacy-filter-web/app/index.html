@@ -141,6 +141,10 @@ td.tk{font-family:var(--mono);color:var(--accent);white-space:nowrap}
 <script type="module">
 const $ = (id) => document.getElementById(id);
 const worker = new Worker("./worker.js", { type: "module" });
+worker.onerror = (e) => showError(
+  "The engine failed to load" + (e && e.message ? ": " + e.message : "") +
+  ". Make sure you are serving the dist/ folder (not app/), with .wasm as application/wasm."
+);
 let ready = false, reqId = 0;
 let dlRefGot = 0, dlRefT = 0, dlSpeed = "";
 const pending = new Map();

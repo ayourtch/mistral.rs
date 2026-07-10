@@ -6,6 +6,7 @@
 
 MODEL_DIR    ?= $(HOME)/models/privacy-filter
 QUANT        ?= q4_0
+EMBED_QUANT  ?= f16
 DIST         := dist
 REPO         := ..
 ZIP          := privacy-filter-web.zip
@@ -34,7 +35,8 @@ model:
 	@mkdir -p $(DIST)/model
 	cargo run --release --manifest-path $(REPO)/Cargo.toml -p mistralrs-core \
 		--example privacy_filter_convert -- \
-		--model "$(MODEL_DIR)" --out "$(DIST)/model/model-$(QUANT).gguf" --quant $(QUANT)
+		--model "$(MODEL_DIR)" --out "$(DIST)/model/model-q4_0.gguf" \
+		--quant $(QUANT) --embed-quant $(EMBED_QUANT)
 	cp "$(MODEL_DIR)/tokenizer.json" $(DIST)/model/
 
 dist: wasm app model

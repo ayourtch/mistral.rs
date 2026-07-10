@@ -557,7 +557,9 @@ impl GgufPrivacyFilter {
         }
 
         Ok(Self {
-            embed: dense(&ct, &mut r, "token_embd.weight", dev)?,
+            // keep the big [vocab, hidden] embedding as f16 in memory (halves its footprint on
+            // mobile); only the looked-up rows are upcast to f32 in forward
+            embed: dense(&ct, &mut r, "token_embd.weight", dev)?.to_dtype(DType::F16)?,
             layers,
             norm: RmsNorm {
                 weight: dense(&ct, &mut r, "output_norm.weight", dev)?,
@@ -588,7 +590,11 @@ impl GgufPrivacyFilter {
     /// `input_ids` is `[1, n]`, returns per-token logits `[n, num_labels]`.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
         let ids = input_ids.squeeze(0)?;
-        let mut xs = self.embed.index_select(&ids, 0)?.unsqueeze(0)?;
+        let mut xs = self
+            .embed
+            .index_select(&ids, 0)?
+            .to_dtype(DType::F32)?
+            .unsqueeze(0)?;
         let n = xs.dim(1)?;
 
         // wasm build is cpu-only: the banded kernel derives the +/-window from the row index, so
