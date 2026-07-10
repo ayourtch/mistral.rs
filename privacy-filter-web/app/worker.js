@@ -5,14 +5,15 @@ import init, { Analyzer, restore } from "./privacy_filter_wasm.js";
 let analyzer = null;
 
 async function cachedBytes(url, onProgress) {
-  const cache = await caches.open("pf-model-v1");
-  let resp = await cache.match(url);
-  if (!resp) {
-    resp = await fetch(url);
-    if (!resp.ok) throw new Error(`fetch ${url}: ${resp.status}`);
-    await cache.put(url, resp.clone());
-  }
-  // stream so we can report download progress on the big weights file
+  // Cache API needs a secure context (https or localhost); over a LAN IP it is absent, so degrade.
+  const cache =
+    typeof caches !== "undefined" ? await caches.open("pf-model-v1").catch(() => null) : null;
+  const hit = cache ? await cache.match(url) : null;
+
+  const resp = hit || (await fetch(url));
+  if (!resp.ok) throw new Error(`fetch ${url}: ${resp.status}`);
+
+  // stream the body so progress is reported as bytes arrive, not after; then cache the result
   const total = Number(resp.headers.get("content-length")) || 0;
   const reader = resp.body.getReader();
   const chunks = [];
@@ -26,9 +27,15 @@ async function cachedBytes(url, onProgress) {
   }
   const out = new Uint8Array(got);
   let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].length;
+    chunks[i] = null; // let the chunk be reclaimed as we go; halves peak memory on mobile
+  }
+  if (cache && !hit) {
+    await cache
+      .put(url, new Response(out, { headers: { "content-length": String(got) } }))
+      .catch(() => {});
   }
   return out;
 }
