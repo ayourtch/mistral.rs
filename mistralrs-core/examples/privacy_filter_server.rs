@@ -1,11 +1,24 @@
 //! A small web UI over openai/privacy-filter: paste text, get the PII highlighted and redacted.
-//! With --json it serves the same thing as a JSON API instead:
-//!
-//!   curl -sd '{"text":"call me at 555-0134"}' localhost:8080
 //!
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- --help
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- \
 //!       --model <hf-snapshot-dir> [--gguf <file.gguf>]
+//!
+//! With --json it serves the same analysis as an API instead of the UI. Start it with
+//! `--json --port 8080`, then POST the text you want analysed:
+//!
+//!   $ curl -sd '{"text":"Hi, I am Jane Doe, call me at 555-0134."}' localhost:8080
+//!   {
+//!     "took_secs": 0.0996,
+//!     "redacted": "Hi, I am [private_person], call me at [private_phone].",
+//!     "spans": [
+//!       {"type":"private_person","score":0.99999,"begin":9,"end":17,"text":"Jane Doe"},
+//!       {"type":"private_phone","score":0.99999,"begin":30,"end":38,"text":"555-0134"}
+//!     ]
+//!   }
+//!
+//! `begin`/`end` are byte offsets into the text you sent. Failures keep the status code and
+//! carry `{"error": "..."}`. With --token, add `-H 'Authorization: Bearer SECRET'`.
 //!
 //! Defaults to 127.0.0.1. Pass --host to expose it, and --token to require
 //! `Authorization: Bearer SECRET`. There is still no TLS: put it behind a reverse proxy.
