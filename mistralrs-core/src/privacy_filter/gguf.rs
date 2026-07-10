@@ -13,12 +13,18 @@ use std::path::Path;
 use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 
+use rayon::prelude::*;
+
 use super::kernels;
 use crate::layers_masker::BidirectionalMasker;
 
 const SWIGLU_ALPHA: f64 = 1.702;
 const SWIGLU_LIMIT: f64 = 7.0;
 const ARCH: &str = "privacy-filter";
+
+// expert load is heavily skewed (median 4 tokens, max ~700), so split big experts into row
+// blocks; otherwise one long task sets the makespan for the whole layer
+const EXPERT_ROW_BLOCK: usize = 128;
 
 fn meta_u32(ct: &gguf_file::Content, key: &str) -> Result<u32> {
     ct.metadata
@@ -259,26 +265,35 @@ impl Moe {
         let x_perm = xs.index_select(&perm_t, 0)?;
         let w_perm = Tensor::from_vec(weights, (n_assign, 1), dev)?;
 
-        let mut chunks: Vec<Tensor> = Vec::with_capacity(n_exp);
+        // one task per expert row block, so a 700-token expert cannot set the makespan
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
         for (e, &(beg, m)) in offsets.iter().enumerate() {
-            if m == 0 {
-                continue;
+            let mut off = 0;
+            while off < m {
+                let len = EXPERT_ROW_BLOCK.min(m - off);
+                tasks.push((e, beg + off, len));
+                off += len;
             }
-
-            let x_e = x_perm.narrow(0, beg, m)?;
-
-            let gate = self.gate[e].forward(&x_e)?.broadcast_add(&self.gate_b[e])?;
-            let up = self.up[e].forward(&x_e)?.broadcast_add(&self.up_b[e])?;
-
-            let gate = gate.clamp(f32::NEG_INFINITY, SWIGLU_LIMIT as f32)?;
-            let up = up.clamp(-SWIGLU_LIMIT as f32, SWIGLU_LIMIT as f32)?;
-
-            let glu = (&gate * candle_nn::ops::sigmoid(&(&gate * SWIGLU_ALPHA)?)?)?;
-            let act = ((up + 1.0)? * glu)?;
-
-            let y = self.down[e].forward(&act)?.broadcast_add(&self.down_b[e])?;
-            chunks.push(y.broadcast_mul(&w_perm.narrow(0, beg, m)?)?);
         }
+
+        let chunks: Vec<Tensor> = tasks
+            .par_iter()
+            .map(|&(e, beg, m)| {
+                let x_e = x_perm.narrow(0, beg, m)?;
+
+                let gate = self.gate[e].forward(&x_e)?.broadcast_add(&self.gate_b[e])?;
+                let up = self.up[e].forward(&x_e)?.broadcast_add(&self.up_b[e])?;
+
+                let gate = gate.clamp(f32::NEG_INFINITY, SWIGLU_LIMIT as f32)?;
+                let up = up.clamp(-SWIGLU_LIMIT as f32, SWIGLU_LIMIT as f32)?;
+
+                let glu = (&gate * candle_nn::ops::sigmoid(&(&gate * SWIGLU_ALPHA)?)?)?;
+                let act = ((up + 1.0)? * glu)?;
+
+                let y = self.down[e].forward(&act)?.broadcast_add(&self.down_b[e])?;
+                y.broadcast_mul(&w_perm.narrow(0, beg, m)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let out = Tensor::zeros((b * n, h), DType::F32, dev)?.index_add(
             &perm_t,
@@ -325,6 +340,7 @@ pub struct GgufPrivacyFilter {
 
 impl GgufPrivacyFilter {
     pub fn load<P: AsRef<Path>>(path: P, max_pos: usize, dev: &Device) -> Result<Self> {
+        let path = path.as_ref();
         let mut r = File::open(path)?;
         let ct = gguf_file::Content::read(&mut r)?;
 
@@ -361,55 +377,64 @@ impl GgufPrivacyFilter {
         let freq_factors = dense(&ct, &mut r, "rope_freqs.weight", dev)?;
         let rotary = Rotary::new(head_dim, base, attn_factor, &freq_factors, max_pos, dev)?;
 
-        let mut layers = Vec::with_capacity(n_layer);
-        for i in 0..n_layer {
-            let p = format!("blk.{i}");
+        // each worker gets its own file handle; the per-expert byte reads dominate the load
+        let layers = (0..n_layer)
+            .into_par_iter()
+            .map(|i| -> Result<Layer> {
+                let mut r = File::open(path)?;
+                let p = format!("blk.{i}");
 
-            let attn = Attention {
-                q: qmatmul(&ct, &mut r, &format!("{p}.attn_q.weight"), dev)?,
-                k: qmatmul(&ct, &mut r, &format!("{p}.attn_k.weight"), dev)?,
-                v: qmatmul(&ct, &mut r, &format!("{p}.attn_v.weight"), dev)?,
-                o: qmatmul(&ct, &mut r, &format!("{p}.attn_output.weight"), dev)?,
-                q_b: dense(&ct, &mut r, &format!("{p}.attn_q.bias"), dev)?,
-                k_b: dense(&ct, &mut r, &format!("{p}.attn_k.bias"), dev)?,
-                v_b: dense(&ct, &mut r, &format!("{p}.attn_v.bias"), dev)?,
-                o_b: dense(&ct, &mut r, &format!("{p}.attn_output.bias"), dev)?,
-                sinks: dense(&ct, &mut r, &format!("{p}.attn_sinks.weight"), dev)?,
-                n_head,
-                n_kv_head,
-                head_dim,
-                window: n_swa / 2,
-            };
+                let attn = Attention {
+                    q: qmatmul(&ct, &mut r, &format!("{p}.attn_q.weight"), dev)?,
+                    k: qmatmul(&ct, &mut r, &format!("{p}.attn_k.weight"), dev)?,
+                    v: qmatmul(&ct, &mut r, &format!("{p}.attn_v.weight"), dev)?,
+                    o: qmatmul(&ct, &mut r, &format!("{p}.attn_output.weight"), dev)?,
+                    q_b: dense(&ct, &mut r, &format!("{p}.attn_q.bias"), dev)?,
+                    k_b: dense(&ct, &mut r, &format!("{p}.attn_k.bias"), dev)?,
+                    v_b: dense(&ct, &mut r, &format!("{p}.attn_v.bias"), dev)?,
+                    o_b: dense(&ct, &mut r, &format!("{p}.attn_output.bias"), dev)?,
+                    sinks: dense(&ct, &mut r, &format!("{p}.attn_sinks.weight"), dev)?,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    window: n_swa / 2,
+                };
 
-            let split = |t: Tensor| -> Result<Vec<Tensor>> {
-                (0..t.dim(0)?).map(|e| t.i(e)?.contiguous()).collect()
-            };
+                let split = |t: Tensor| -> Result<Vec<Tensor>> {
+                    (0..t.dim(0)?).map(|e| t.i(e)?.contiguous()).collect()
+                };
 
-            let moe = Moe {
-                router: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.weight"), dev)?,
-                router_b: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.bias"), dev)?,
-                gate: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_gate_exps.weight"), dev)?,
-                up: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_up_exps.weight"), dev)?,
-                down: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_down_exps.weight"), dev)?,
-                gate_b: split(dense(&ct, &mut r, &format!("{p}.ffn_gate_exps.bias"), dev)?)?,
-                up_b: split(dense(&ct, &mut r, &format!("{p}.ffn_up_exps.bias"), dev)?)?,
-                down_b: split(dense(&ct, &mut r, &format!("{p}.ffn_down_exps.bias"), dev)?)?,
-                top_k,
-            };
+                let moe = Moe {
+                    router: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.weight"), dev)?,
+                    router_b: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.bias"), dev)?,
+                    gate: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_gate_exps.weight"), dev)?,
+                    up: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_up_exps.weight"), dev)?,
+                    down: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_down_exps.weight"), dev)?,
+                    gate_b: split(dense(&ct, &mut r, &format!("{p}.ffn_gate_exps.bias"), dev)?)?,
+                    up_b: split(dense(&ct, &mut r, &format!("{p}.ffn_up_exps.bias"), dev)?)?,
+                    down_b: split(dense(&ct, &mut r, &format!("{p}.ffn_down_exps.bias"), dev)?)?,
+                    top_k,
+                };
 
-            layers.push(Layer {
-                attn,
-                moe,
-                input_norm: RmsNorm {
-                    weight: dense(&ct, &mut r, &format!("{p}.attn_norm.weight"), dev)?,
-                    eps,
-                },
-                post_attn_norm: RmsNorm {
-                    weight: dense(&ct, &mut r, &format!("{p}.post_attention_norm.weight"), dev)?,
-                    eps,
-                },
-            });
-        }
+                Ok(Layer {
+                    attn,
+                    moe,
+                    input_norm: RmsNorm {
+                        weight: dense(&ct, &mut r, &format!("{p}.attn_norm.weight"), dev)?,
+                        eps,
+                    },
+                    post_attn_norm: RmsNorm {
+                        weight: dense(
+                            &ct,
+                            &mut r,
+                            &format!("{p}.post_attention_norm.weight"),
+                            dev,
+                        )?,
+                        eps,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
             embed: dense(&ct, &mut r, "token_embd.weight", dev)?,
