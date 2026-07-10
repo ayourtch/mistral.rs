@@ -42,6 +42,10 @@ impl Analyzer {
         tokenizer_json: &str,
         on_progress: js_sys::Function,
     ) -> Result<Analyzer, JsError> {
+        // parse the tokenizer first, while memory is still low: the 27 MB json parse has a large
+        // transient working set, and doing it after the model is resident (plus the input bytes
+        // still held) can push a browser tab past its wasm-memory limit and stall.
+        let tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).map_err(to_js)?;
         let mut cb = |done: usize, total: usize| {
             let _ = on_progress.call2(
                 &JsValue::NULL,
@@ -50,7 +54,6 @@ impl Analyzer {
             );
         };
         let model = GgufPrivacyFilter::load(gguf, BUDGET, &Device::Cpu, &mut cb).map_err(to_js)?;
-        let tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).map_err(to_js)?;
         let labels: Vec<String> = model.labels().to_vec();
         let n_lab = labels.len();
         let tagset = TagSet::new(&labels);

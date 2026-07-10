@@ -154,9 +154,9 @@ worker.onmessage = (e) => {
   if (m.type === "status") {
     $("ltitle").textContent = m.stage === "build" ? "Preparing model" : "Downloading model";
     $("lmsg").textContent = m.stage === "build"
-      ? "Unpacking weights (a few seconds)..."
+      ? "Preparing tokenizer, then weights..."
       : "Fetching the quantized model...";
-    if (m.stage === "build") { $("lbarwrap").classList.add("indet"); $("lcount").textContent = "building..."; }
+    if (m.stage === "build") { $("lbarwrap").classList.add("indet"); $("lcount").textContent = "preparing..."; }
   } else if (m.type === "progress") {
     const now = performance.now();
     if (!dlRefT) { dlRefT = now; dlRefGot = m.got; }
