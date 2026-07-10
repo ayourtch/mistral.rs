@@ -1,24 +1,30 @@
-//! A small web UI over openai/privacy-filter: paste text, get the PII highlighted and redacted.
+//! A local pseudonymization service over openai/privacy-filter. Paste text with PII and get back
+//! three things: the text with each entity replaced by a stable placeholder (`[[PRIVATE_PERSON_1]]`,
+//! reused for every mention of that entity), the placeholder->original mapping to keep, and an
+//! instruction to paste alongside so a downstream LLM leaves the placeholders intact. The reverse
+//! takes the model's reply plus your mapping and restores the originals.
 //!
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- --help
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- \
 //!       --model <hf-snapshot-dir> [--gguf <file.gguf>]
 //!
-//! With --json it serves the same analysis as an API instead of the UI. Start it with
-//! `--json --port 8080`, then POST the text you want analysed:
+//! The UI has two pages: `/` obfuscates, `/restore` puts the originals back. With --json it serves
+//! the same two operations as an API. Start it with `--json --port 8080`, then:
 //!
-//!   $ curl -sd '{"text":"Hi, I am Jane Doe, call me at 555-0134."}' localhost:8080
+//!   $ curl -sd '{"text":"Hi, I am Jane Doe, call me at 555-0134."}' localhost:8080/pseudonymize
 //!   {
 //!     "took_secs": 0.0996,
-//!     "redacted": "Hi, I am [private_person], call me at [private_phone].",
-//!     "spans": [
-//!       {"type":"private_person","score":0.99999,"begin":9,"end":17,"text":"Jane Doe"},
-//!       {"type":"private_phone","score":0.99999,"begin":30,"end":38,"text":"555-0134"}
-//!     ]
+//!     "obfuscated": "Hi, I am [[PRIVATE_PERSON_1]], call me at [[PRIVATE_PHONE_1]].",
+//!     "mapping": {"[[PRIVATE_PERSON_1]]": "Jane Doe", "[[PRIVATE_PHONE_1]]": "555-0134"},
+//!     "entities": [{"placeholder":"[[PRIVATE_PERSON_1]]","original":"Jane Doe","type":"private_person"}, ...],
+//!     "instruction": "The text below has had private information replaced ..."
 //!   }
+//!   $ curl -sd '{"text":"Thanks [[PRIVATE_PERSON_1]]!","mapping":{"[[PRIVATE_PERSON_1]]":"Jane Doe"}}' \
+//!       localhost:8080/restore
+//!   {"restored": "Thanks Jane Doe!"}
 //!
-//! `begin`/`end` are byte offsets into the text you sent. Failures keep the status code and
-//! carry `{"error": "..."}`. With --token, add `-H 'Authorization: Bearer SECRET'`.
+//! Failures keep the status code and carry `{"error": "..."}`. With --token, add
+//! `-H 'Authorization: Bearer SECRET'`.
 //!
 //! Defaults to 127.0.0.1. Pass --host to expose it, and --token to require
 //! `Authorization: Bearer SECRET`. There is still no TLS: put it behind a reverse proxy.
@@ -41,7 +47,8 @@ use clap::Parser;
 use tokenizers::Tokenizer;
 
 use mistralrs_core::privacy_filter::{
-    decode, log_softmax, redact, span_range, Config, GgufPrivacyFilter, PrivacyFilter, Span, TagSet,
+    decode, log_softmax, mapping_json, pseudonymize, restore, span_range, Config,
+    GgufPrivacyFilter, PrivacyFilter, Pseudonymized, Span, TagSet,
 };
 
 /// Longest document we will accept, in tokens. The attention band makes memory linear, but a
@@ -101,33 +108,32 @@ struct Args {
 
 /// GET / in --json mode, since a browser pointed at the service should learn how to call it.
 const USAGE_JSON: &str = concat!(
-    r#"{"usage":"POST / with {\"text\": \"...\"}, "#,
-    r#"returns {\"took_secs\", \"redacted\", \"spans\": [{\"type\", \"score\", "#,
-    r#"\"begin\", \"end\", \"text\"}]}. Offsets are byte indices into the request text."}"#,
+    r#"{"usage":"POST /pseudonymize with {\"text\": \"...\"} returns "#,
+    r#"{\"took_secs\", \"obfuscated\", \"mapping\": {placeholder: original}, "#,
+    r#"\"entities\": [{\"placeholder\", \"original\", \"type\"}], \"instruction\"}. "#,
+    r#"POST /restore with {\"text\": \"...\", \"mapping\": {placeholder: original}} "#,
+    r#"returns {\"restored\"}."}"#,
     "\n"
 );
 
 #[derive(serde::Deserialize)]
-struct AnalyzeRequest {
+struct PseudonymizeRequest {
     text: String,
 }
 
-#[derive(serde::Serialize)]
-struct SpanJson<'a> {
-    #[serde(rename = "type")]
-    ty: &'a str,
-    score: f32,
-    /// byte offsets into the request text
-    begin: usize,
-    end: usize,
-    text: &'a str,
+#[derive(serde::Deserialize)]
+struct RestoreRequest {
+    text: String,
+    #[serde(default)]
+    mapping: std::collections::HashMap<String, String>,
 }
 
 #[derive(serde::Serialize)]
-struct AnalyzeResponse<'a> {
-    took_secs: f64,
-    redacted: String,
-    spans: Vec<SpanJson<'a>>,
+struct EntityJson<'a> {
+    placeholder: &'a str,
+    original: &'a str,
+    #[serde(rename = "type")]
+    ty: &'a str,
 }
 
 /// Detected spans plus the tokenizer's byte offsets, which map them back onto the input.
@@ -310,6 +316,10 @@ th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #ddd;font-siz
 @media(prefers-color-scheme:dark){th,td{border-color:#333}}
 mark{padding:.05rem .15rem;border-radius:3px}
 .meta{color:#777;font-size:.85rem}
+nav{margin-bottom:1rem}nav a{margin-right:1.2rem;font-weight:600}
+label{display:block;margin-top:1rem;font-weight:600}
+textarea[readonly]{height:auto;min-height:5rem}
+.copy{color:#777;font-size:.8rem;font-weight:400}
 ";
 
 /// One colour per PII type, stable across requests because the tagset order is fixed.
@@ -327,74 +337,135 @@ fn page(body: &str) -> String {
     )
 }
 
-fn form(text: &str) -> String {
+const NAV: &str = "<nav><a href=/>Obfuscate</a><a href=/restore>Restore</a></nav>\
+     <p class=meta>openai/privacy-filter, running locally on the CPU. Nothing leaves this machine.</p>";
+
+fn obfuscate_form(text: &str) -> String {
     format!(
-        "<h1>privacy-filter</h1>\
-         <p class=meta>openai/privacy-filter, running locally on the CPU.</p>\
+        "<h1>privacy-filter</h1>{NAV}\
          <form method=post action=/>\
-         <textarea name=text placeholder=\"Paste text that may contain PII...\">{}</textarea>\
-         <br><button type=submit>Detect PII</button></form>",
+         <label for=text>Text with PII</label>\
+         <textarea id=text name=text placeholder=\"Paste text that may contain PII...\">{}</textarea>\
+         <br><button type=submit>Obfuscate</button></form>",
         html_escape(text)
     )
 }
 
-fn render(app: &App, text: &str, spans: &[Span], offsets: &[(usize, usize)], took: f64) -> String {
-    let mut out = form(text);
+fn restore_form(text: &str, mapping: &str, err: Option<&str>) -> String {
+    let mut out = format!(
+        "<h1>privacy-filter</h1>{NAV}\
+         <form method=post action=/restore>\
+         <label for=rtext>The LLM reply, still holding placeholders</label>\
+         <textarea id=rtext name=text placeholder=\"Paste the reply that still has [[...]] tokens...\">{}</textarea>\
+         <label for=rmap>Your saved mapping (JSON)</label>\
+         <textarea id=rmap name=mapping placeholder='{{\"[[PRIVATE_PERSON_1]]\": \"Andrew\"}}'>{}</textarea>\
+         <br><button type=submit>Restore</button></form>",
+        html_escape(text),
+        html_escape(mapping)
+    );
+    if let Some(e) = err {
+        let _ = write!(out, "<p><b>Error:</b> {}</p>", html_escape(e));
+    }
+    out
+}
 
-    if spans.is_empty() {
-        let _ = write!(out, "<h2>No PII detected</h2><p class=meta>{took:.2} s</p>");
+/// A readonly textarea the user can select and copy. Inline JS is blocked by the CSP, so there is
+/// no copy button by design; the value is the whole point, so it must not be truncated.
+fn output_box(label: &str, value: &str) -> String {
+    format!(
+        "<label>{} <span class=copy>(click, select all, copy)</span></label>\
+         <textarea readonly rows=6>{}</textarea>",
+        html_escape(label),
+        html_escape(value)
+    )
+}
+
+fn render_obfuscate(
+    app: &App,
+    text: &str,
+    spans: &[Span],
+    offsets: &[(usize, usize)],
+    p: &Pseudonymized,
+    took: f64,
+) -> String {
+    let mut out = obfuscate_form(text);
+
+    if p.entities.is_empty() {
+        let _ = write!(
+            out,
+            "<h2>No PII detected</h2><p class=meta>{took:.2} s. The text is unchanged.</p>"
+        );
         return page(&out);
     }
 
     let _ = write!(
         out,
-        "<h2>{} span{} found</h2><p class=meta>{took:.2} s</p>",
+        "<h2>{} entit{} across {} mention{}</h2><p class=meta>{took:.2} s</p>",
+        p.entities.len(),
+        if p.entities.len() == 1 { "y" } else { "ies" },
         spans.len(),
         if spans.len() == 1 { "" } else { "s" }
     );
 
-    // the original text with each span wrapped in a coloured mark
+    out.push_str(&output_box(
+        "1. Obfuscated text - send this to the LLM",
+        &p.text,
+    ));
+    out.push_str(&output_box(
+        "2. Instruction - paste this alongside the text",
+        &p.instruction,
+    ));
+    out.push_str(&output_box(
+        "3. Mapping - keep this private, you need it to restore the reply",
+        &mapping_json(&p.entities),
+    ));
+
+    let mut ph: std::collections::HashMap<(&str, &str), &str> = std::collections::HashMap::new();
+    for e in &p.entities {
+        ph.insert((e.ty.as_str(), e.original.as_str()), e.placeholder.as_str());
+    }
+
     let mut hl = String::new();
     let mut pos = 0;
     for sp in spans {
-        let (b, e) = snap(text, span_range(sp, offsets, text));
+        let (rb, re) = span_range(sp, offsets, text);
+        let (b, e) = snap(text, (rb, re));
         if b < pos {
             continue;
         }
         hl.push_str(&html_escape(&text[pos..b]));
+        let ty = app.tagset.types[sp.ty].as_str();
+        let placeholder = ph.get(&(ty, &text[rb..re])).copied().unwrap_or("?");
         let _ = write!(
             hl,
-            "<mark style=\"background:{}\" title=\"{} ({:.3})\">{}</mark>",
+            "<mark style=\"background:{}\" title=\"{}\">{}</mark>",
             colour(sp.ty),
-            html_escape(&app.tagset.types[sp.ty]),
-            sp.score,
+            html_escape(placeholder),
             html_escape(&text[b..e])
         );
         pos = e;
     }
     hl.push_str(&html_escape(&text[pos..]));
-    let _ = write!(out, "<h3>Highlighted</h3><pre>{hl}</pre>");
+    let _ = write!(out, "<h3>What was replaced</h3><pre>{hl}</pre>");
 
-    let _ = write!(
-        out,
-        "<h3>Redacted</h3><pre>{}</pre>",
-        html_escape(&redact(spans, offsets, text, &app.tagset))
-    );
-
-    out.push_str("<h3>Spans</h3><table><tr><th>type<th>score<th>text</tr>");
-    for sp in spans {
-        let (b, e) = snap(text, span_range(sp, offsets, text));
+    out.push_str("<h3>Entities</h3><table><tr><th>placeholder<th>type<th>original</tr>");
+    for e in &p.entities {
         let _ = write!(
             out,
-            "<tr><td><mark style=\"background:{}\">{}</mark><td>{:.4}<td>{}</tr>",
-            colour(sp.ty),
-            html_escape(&app.tagset.types[sp.ty]),
-            sp.score,
-            html_escape(&text[b..e])
+            "<tr><td>{}<td>{}<td>{}</tr>",
+            html_escape(&e.placeholder),
+            html_escape(&e.ty),
+            html_escape(&e.original)
         );
     }
     out.push_str("</table>");
 
+    page(&out)
+}
+
+fn render_restore(text: &str, mapping: &str, restored: &str) -> String {
+    let mut out = restore_form(text, mapping, None);
+    out.push_str(&output_box("Restored text", restored));
     page(&out)
 }
 
@@ -448,32 +519,38 @@ fn fail(app: &App, stream: &mut TcpStream, status: &str, msg: &str) -> std::io::
     }
 }
 
-fn render_json(
-    app: &App,
-    text: &str,
-    spans: &[Span],
-    offsets: &[(usize, usize)],
-    took: f64,
-) -> String {
-    let redacted = redact(spans, offsets, text, &app.tagset);
-    let spans = spans
+#[derive(serde::Serialize)]
+struct PseudonymizeResponse<'a> {
+    took_secs: f64,
+    obfuscated: &'a str,
+    mapping: serde_json::Value,
+    entities: Vec<EntityJson<'a>>,
+    instruction: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct RestoreResponse {
+    restored: String,
+}
+
+fn pseudonymize_json(p: &Pseudonymized, took: f64) -> String {
+    let mapping: serde_json::Value =
+        serde_json::from_str(&mapping_json(&p.entities)).unwrap_or(serde_json::Value::Null);
+    let entities = p
+        .entities
         .iter()
-        .map(|sp| {
-            let (b, e) = snap(text, span_range(sp, offsets, text));
-            SpanJson {
-                ty: &app.tagset.types[sp.ty],
-                score: sp.score,
-                begin: b,
-                end: e,
-                text: &text[b..e],
-            }
+        .map(|e| EntityJson {
+            placeholder: &e.placeholder,
+            original: &e.original,
+            ty: &e.ty,
         })
         .collect();
-
-    let body = AnalyzeResponse {
+    let body = PseudonymizeResponse {
         took_secs: took,
-        redacted,
-        spans,
+        obfuscated: &p.text,
+        mapping,
+        entities,
+        instruction: &p.instruction,
     };
     serde_json::to_string(&body).unwrap_or_else(|e| err_json(&e.to_string()))
 }
@@ -578,25 +655,34 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
     if path == "/healthz" {
         return Ok(respond_text(stream, "200 OK", "ok\n")?);
     }
-    if path != "/" {
+    let known = path == "/" || path == "/restore" || (app.json && path == "/pseudonymize");
+    if !known {
         return Ok(fail(app, stream, "404 Not Found", path)?);
     }
 
     match method.as_str() {
         "GET" => {
             if app.json {
-                respond_json(stream, "200 OK", USAGE_JSON)?;
-            } else {
-                respond(stream, "200 OK", &page(&form("")))?;
+                return Ok(respond_json(stream, "200 OK", USAGE_JSON)?);
             }
-            return Ok(());
+            let body = if path == "/restore" {
+                page(&restore_form("", "", None))
+            } else {
+                page(&obfuscate_form(""))
+            };
+            return Ok(respond(stream, "200 OK", &body)?);
         }
         // a HEAD response carries the headers of the GET but no body
         "HEAD" => {
             let (ctype, body) = if app.json {
                 ("application/json", USAGE_JSON.to_string())
+            } else if path == "/restore" {
+                (
+                    "text/html; charset=utf-8",
+                    page(&restore_form("", "", None)),
+                )
             } else {
-                ("text/html; charset=utf-8", page(&form("")))
+                ("text/html; charset=utf-8", page(&obfuscate_form("")))
             };
             return Ok(write!(
                 stream,
@@ -628,13 +714,28 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
         return Ok(fail(app, stream, "400 Bad Request", "short body")?);
     }
 
+    if path == "/restore" {
+        handle_restore(app, stream, peer, &body)
+    } else {
+        handle_obfuscate(app, stream, peer, &body)
+    }
+}
+
+/// Detect PII, then replace each entity with its placeholder. Serves the three-part obfuscation
+/// result: the obfuscated text, the mapping to keep, and the instruction for the LLM.
+fn handle_obfuscate(
+    app: &App,
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    body: &[u8],
+) -> Result<()> {
     let text = if app.json {
-        match serde_json::from_slice::<AnalyzeRequest>(&body) {
+        match serde_json::from_slice::<PseudonymizeRequest>(body) {
             Ok(r) => r.text,
             Err(e) => return Ok(fail(app, stream, "400 Bad Request", &e.to_string())?),
         }
     } else {
-        std::str::from_utf8(&body)
+        std::str::from_utf8(body)
             .ok()
             .and_then(|b| form_decode(b, "text"))
             .unwrap_or_default()
@@ -644,17 +745,17 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
     match app.analyze(&text) {
         Ok((spans, offsets)) => {
             let secs = t.elapsed().as_secs_f64();
+            let p = pseudonymize(&spans, &offsets, &text, &app.tagset);
             // never log the submitted text: it is exactly what the user asked us to keep private
             eprintln!(
-                "{peer}: {} bytes, {} spans, {secs:.2}s",
+                "{peer}: obfuscate {} bytes, {} entities, {secs:.2}s",
                 text.len(),
-                spans.len()
+                p.entities.len()
             );
             if app.json {
-                let body = render_json(app, &text, &spans, &offsets, secs);
-                respond_json(stream, "200 OK", &body)?;
+                respond_json(stream, "200 OK", &pseudonymize_json(&p, secs))?;
             } else {
-                let html = render(app, &text, &spans, &offsets, secs);
+                let html = render_obfuscate(app, &text, &spans, &offsets, &p, secs);
                 respond(stream, "200 OK", &html)?;
             }
         }
@@ -665,7 +766,7 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
             } else {
                 let html = page(&format!(
                     "{}<p><b>Error:</b> {}</p>",
-                    form(&text),
+                    obfuscate_form(&text),
                     html_escape(&e.to_string())
                 ));
                 respond(stream, "400 Bad Request", &html)?;
@@ -673,6 +774,59 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Put the originals back. No model runs here: it is a pure text substitution driven by the
+/// mapping the user saved when they obfuscated.
+fn handle_restore(app: &App, stream: &mut TcpStream, peer: SocketAddr, body: &[u8]) -> Result<()> {
+    if app.json {
+        let req: RestoreRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return Ok(fail(app, stream, "400 Bad Request", &e.to_string())?),
+        };
+        eprintln!(
+            "{peer}: restore {} bytes, {} keys",
+            req.text.len(),
+            req.mapping.len()
+        );
+        let restored = restore(&req.text, &req.mapping);
+        let body = serde_json::to_string(&RestoreResponse { restored })
+            .unwrap_or_else(|e| err_json(&e.to_string()));
+        return Ok(respond_json(stream, "200 OK", &body)?);
+    }
+
+    let form = std::str::from_utf8(body).ok();
+    let text = form
+        .and_then(|b| form_decode(b, "text"))
+        .unwrap_or_default();
+    let mapping_raw = form
+        .and_then(|b| form_decode(b, "mapping"))
+        .unwrap_or_default();
+
+    let mapping: std::collections::HashMap<String, String> = if mapping_raw.trim().is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        match serde_json::from_str(&mapping_raw) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = format!("mapping is not valid JSON: {e}");
+                let html = page(&restore_form(&text, &mapping_raw, Some(&msg)));
+                return Ok(respond(stream, "400 Bad Request", &html)?);
+            }
+        }
+    };
+
+    eprintln!(
+        "{peer}: restore {} bytes, {} keys",
+        text.len(),
+        mapping.len()
+    );
+    let restored = restore(&text, &mapping);
+    Ok(respond(
+        stream,
+        "200 OK",
+        &render_restore(&text, &mapping_raw, &restored),
+    )?)
 }
 
 fn main() -> Result<()> {

@@ -11,8 +11,10 @@ mod decode;
 mod gguf;
 mod kernels;
 mod model;
+mod pseudonymize;
 
 pub use config::{Config, RopeParameters};
 pub use decode::{decode, log_softmax, redact, span_range, Label, Span, Tag, TagSet};
 pub use gguf::GgufPrivacyFilter;
 pub use model::PrivacyFilter;
+pub use pseudonymize::{mapping_json, pseudonymize, restore, Entity, Pseudonymized};
