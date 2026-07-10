@@ -95,6 +95,78 @@ fn expert_qmatmuls(
         .collect()
 }
 
+/// Builds the dense expert layout from an f32/f16 gguf. Returns None for quantized experts,
+/// which keep the per-expert QMatMul path.
+fn dense_experts(
+    ct: &gguf_file::Content,
+    r: &mut File,
+    p: &str,
+    dev: &Device,
+) -> Result<Option<DenseExperts>> {
+    let info = ct
+        .tensor_infos
+        .get(&format!("{p}.ffn_gate_exps.weight"))
+        .ok_or_else(|| candle_core::Error::Msg(format!("missing {p}.ffn_gate_exps.weight")))?;
+    if !matches!(info.ggml_dtype, GgmlDType::F32 | GgmlDType::F16) {
+        return Ok(None);
+    }
+
+    let n_exp = info.shape.dims()[0];
+    let inter = info.shape.dims()[1];
+    let h = info.shape.dims()[2];
+
+    // gguf stores [n_exp, out, in]; moe_cpu wants [n_exp, in, out]. Transposing with candle
+    // would cost a dequantize, a transpose-contiguous and a cat: three passes over ~5 GB.
+    let gate = dense(ct, r, &format!("{p}.ffn_gate_exps.weight"), dev)?;
+    let up = dense(ct, r, &format!("{p}.ffn_up_exps.weight"), dev)?;
+
+    let mut gu = vec![0f32; n_exp * h * 2 * inter];
+    {
+        let (g, _gg) = kernels::cpu_f32(&gate, n_exp * inter * h)?;
+        let (u, _ug) = kernels::cpu_f32(&up, n_exp * inter * h)?;
+        gu.par_chunks_mut(h * 2 * inter)
+            .enumerate()
+            .for_each(|(e, dst)| {
+                let (gs, us) = (&g[e * inter * h..], &u[e * inter * h..]);
+                for row in 0..h {
+                    for c in 0..inter {
+                        dst[row * 2 * inter + c] = gs[c * h + row];
+                        dst[row * 2 * inter + inter + c] = us[c * h + row];
+                    }
+                }
+            });
+    }
+    drop(gate);
+    drop(up);
+
+    let down_g = dense(ct, r, &format!("{p}.ffn_down_exps.weight"), dev)?;
+    let mut dn = vec![0f32; n_exp * inter * h];
+    {
+        let (d, _dg) = kernels::cpu_f32(&down_g, n_exp * h * inter)?;
+        dn.par_chunks_mut(inter * h)
+            .enumerate()
+            .for_each(|(e, dst)| {
+                let ds = &d[e * h * inter..];
+                for row in 0..inter {
+                    for c in 0..h {
+                        dst[row * h + c] = ds[c * inter + row];
+                    }
+                }
+            });
+    }
+    drop(down_g);
+
+    let gate_b = dense(ct, r, &format!("{p}.ffn_gate_exps.bias"), dev)?;
+    let up_b = dense(ct, r, &format!("{p}.ffn_up_exps.bias"), dev)?;
+
+    Ok(Some(DenseExperts {
+        gate_up: Tensor::from_vec(gu, (n_exp, h, 2 * inter), dev)?,
+        gate_up_bias: Tensor::cat(&[gate_b, up_b], 1)?.contiguous()?,
+        down: Tensor::from_vec(dn, (n_exp, inter, h), dev)?,
+        down_bias: dense(ct, r, &format!("{p}.ffn_down_exps.bias"), dev)?,
+    }))
+}
+
 struct RmsNorm {
     weight: Tensor,
     eps: f64,
@@ -218,6 +290,15 @@ impl Attention {
     }
 }
 
+/// f32/f16 gguf experts, laid out for `kernels::moe_cpu`: `gate_up` is `[n_exp, h, 2*inter]`
+/// with gate and up as concatenated halves, `down` is `[n_exp, inter, h]`.
+struct DenseExperts {
+    gate_up: Tensor,
+    gate_up_bias: Tensor,
+    down: Tensor,
+    down_bias: Tensor,
+}
+
 struct Moe {
     router: Tensor,
     router_b: Tensor,
@@ -228,6 +309,11 @@ struct Moe {
     up_b: Vec<Tensor>,
     down_b: Vec<Tensor>,
     top_k: usize,
+    inter: usize,
+    n_exp: usize,
+    /// present when the gguf keeps the experts in f32/f16; then the direct-gemm path applies
+    /// and the per-expert QMatMuls above are not built at all
+    dense: Option<DenseExperts>,
 }
 
 impl Moe {
@@ -243,8 +329,23 @@ impl Moe {
             .flatten_all()?
             .to_vec1::<f32>()?;
 
-        let n_exp = self.gate.len();
+        let n_exp = self.n_exp;
         let per_expert = kernels::route_top_k(&logits, b * n, n_exp, self.top_k);
+
+        if let (true, Some(d)) = (dev.is_cpu(), &self.dense) {
+            let out = kernels::moe_cpu(
+                &xs,
+                &d.gate_up,
+                &d.gate_up_bias,
+                &d.down,
+                &d.down_bias,
+                &per_expert,
+                b * n,
+                h,
+                self.inter,
+            )?;
+            return out.reshape((b, n, h));
+        }
 
         // gather once into an expert-sorted permutation, then take zero-copy slices per expert
         let n_assign = b * n * self.top_k;
@@ -358,6 +459,8 @@ impl GgufPrivacyFilter {
         let n_kv_head = meta_u32(&ct, "privacy-filter.attention.head_count_kv")? as usize;
         let head_dim = meta_u32(&ct, "privacy-filter.attention.key_length")? as usize;
         let top_k = meta_u32(&ct, "privacy-filter.expert_used_count")? as usize;
+        let n_exp = meta_u32(&ct, "privacy-filter.expert_count")? as usize;
+        let inter = meta_u32(&ct, "privacy-filter.expert_feed_forward_length")? as usize;
         let n_swa = meta_u32(&ct, "privacy-filter.attention.sliding_window")? as usize;
         let eps = f64::from(meta_f32(
             &ct,
@@ -404,16 +507,40 @@ impl GgufPrivacyFilter {
                     (0..t.dim(0)?).map(|e| t.i(e)?.contiguous()).collect()
                 };
 
+                // f32/f16 experts go through the direct gemm kernel on cpu; only quantized
+                // ones need the per-expert QMatMuls, which are far slower
+                let dense_e = if dev.is_cpu() {
+                    dense_experts(&ct, &mut r, &p, dev)?
+                } else {
+                    None
+                };
+
+                let quant = dense_e.is_none();
                 let moe = Moe {
                     router: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.weight"), dev)?,
                     router_b: dense(&ct, &mut r, &format!("{p}.ffn_gate_inp.bias"), dev)?,
-                    gate: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_gate_exps.weight"), dev)?,
-                    up: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_up_exps.weight"), dev)?,
-                    down: expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_down_exps.weight"), dev)?,
+                    gate: if quant {
+                        expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_gate_exps.weight"), dev)?
+                    } else {
+                        Vec::new()
+                    },
+                    up: if quant {
+                        expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_up_exps.weight"), dev)?
+                    } else {
+                        Vec::new()
+                    },
+                    down: if quant {
+                        expert_qmatmuls(&ct, &mut r, &format!("{p}.ffn_down_exps.weight"), dev)?
+                    } else {
+                        Vec::new()
+                    },
                     gate_b: split(dense(&ct, &mut r, &format!("{p}.ffn_gate_exps.bias"), dev)?)?,
                     up_b: split(dense(&ct, &mut r, &format!("{p}.ffn_up_exps.bias"), dev)?)?,
                     down_b: split(dense(&ct, &mut r, &format!("{p}.ffn_down_exps.bias"), dev)?)?,
                     top_k,
+                    inter,
+                    n_exp,
+                    dense: dense_e,
                 };
 
                 Ok(Layer {

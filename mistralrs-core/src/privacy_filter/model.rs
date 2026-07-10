@@ -4,7 +4,7 @@ use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Linear, Module, VarBuilder};
 use rayon::prelude::*;
 
-use super::kernels::{self, cpu_f32};
+use super::kernels;
 
 use crate::layers_masker::BidirectionalMasker;
 
@@ -12,10 +12,6 @@ use super::config::Config;
 
 const SWIGLU_ALPHA: f64 = 1.702;
 const SWIGLU_LIMIT: f64 = 7.0;
-
-// expert load is heavily skewed (median 4 tokens, max ~700), so split big experts into
-// row blocks; otherwise one long task sets the makespan for the whole layer
-const EXPERT_ROW_BLOCK: usize = 128;
 
 struct RmsNorm {
     weight: Tensor,
@@ -310,125 +306,18 @@ impl Moe {
             return self.forward_candle(&xs, &per_expert, b, n, h);
         }
 
-        debug_assert!(xs.is_contiguous());
-        let inter = self.inter;
-        let (x_all, _xg) = cpu_f32(&xs, b * n * h)?;
-        let (gu_all, _gg) = cpu_f32(&self.gate_up, self.n_exp * h * 2 * inter)?;
-        let (gub_all, _gbg) = cpu_f32(&self.gate_up_bias, self.n_exp * 2 * inter)?;
-        let (dn_all, _dg) = cpu_f32(&self.down, self.n_exp * inter * h)?;
-        let (dnb_all, _dbg) = cpu_f32(&self.down_bias, self.n_exp * h)?;
-
-        // one task per expert row-block; each task's gemms run single-threaded, tasks run in parallel
-        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
-        for (e, toks) in per_expert.iter().enumerate() {
-            let mut off = 0;
-            while off < toks.len() {
-                let len = EXPERT_ROW_BLOCK.min(toks.len() - off);
-                tasks.push((e, off, len));
-                off += len;
-            }
-        }
-
-        let results: Vec<Vec<f32>> = tasks
-            .par_iter()
-            .map(|&(e, off, m)| {
-                let toks = &per_expert[e][off..off + m];
-                let gu_w = &gu_all[e * h * 2 * inter..];
-                let dn_w = &dn_all[e * inter * h..];
-
-                let mut a = vec![0f32; m * h];
-                for (r, (tok, _)) in toks.iter().enumerate() {
-                    let t = *tok as usize;
-                    a[r * h..(r + 1) * h].copy_from_slice(&x_all[t * h..(t + 1) * h]);
-                }
-
-                let mut gu = vec![0f32; m * 2 * inter];
-                unsafe {
-                    gemm::gemm(
-                        m,
-                        2 * inter,
-                        h,
-                        gu.as_mut_ptr(),
-                        1,
-                        (2 * inter) as isize,
-                        false,
-                        a.as_ptr(),
-                        1,
-                        h as isize,
-                        gu_w.as_ptr(),
-                        1,
-                        (2 * inter) as isize,
-                        0f32,
-                        1f32,
-                        false,
-                        false,
-                        false,
-                        gemm::Parallelism::None,
-                    );
-                }
-
-                let gub = &gub_all[e * 2 * inter..e * 2 * inter + 2 * inter];
-                let mut act = vec![0f32; m * inter];
-                for r in 0..m {
-                    let src = &gu[r * 2 * inter..(r + 1) * 2 * inter];
-                    let dst = &mut act[r * inter..(r + 1) * inter];
-                    for j in 0..inter {
-                        let g = (src[j] + gub[j]).min(SWIGLU_LIMIT as f32);
-                        let u = (src[inter + j] + gub[inter + j])
-                            .clamp(-(SWIGLU_LIMIT as f32), SWIGLU_LIMIT as f32);
-                        let sig = 1.0 / (1.0 + (-(SWIGLU_ALPHA as f32) * g).exp());
-                        dst[j] = (u + 1.0) * (g * sig);
-                    }
-                }
-
-                let mut y = vec![0f32; m * h];
-                unsafe {
-                    gemm::gemm(
-                        m,
-                        h,
-                        inter,
-                        y.as_mut_ptr(),
-                        1,
-                        h as isize,
-                        false,
-                        act.as_ptr(),
-                        1,
-                        inter as isize,
-                        dn_w.as_ptr(),
-                        1,
-                        h as isize,
-                        0f32,
-                        1f32,
-                        false,
-                        false,
-                        false,
-                        gemm::Parallelism::None,
-                    );
-                }
-
-                let db = &dnb_all[e * h..e * h + h];
-                for (r, (_, w)) in toks.iter().enumerate() {
-                    let row = &mut y[r * h..(r + 1) * h];
-                    for j in 0..h {
-                        row[j] = (row[j] + db[j]) * w;
-                    }
-                }
-                y
-            })
-            .collect();
-
-        // deterministic accumulation: tasks are in ascending expert then ascending row order
-        let mut out = vec![0f32; b * n * h];
-        for ((e, off, m), y) in tasks.iter().zip(&results) {
-            for (r, (tok, _)) in per_expert[*e][*off..*off + *m].iter().enumerate() {
-                let t = *tok as usize;
-                let dst = &mut out[t * h..(t + 1) * h];
-                for (d, s) in dst.iter_mut().zip(&y[r * h..(r + 1) * h]) {
-                    *d += s;
-                }
-            }
-        }
-        Tensor::from_vec(out, (b, n, h), dev)
+        let out = kernels::moe_cpu(
+            &xs,
+            &self.gate_up,
+            &self.gate_up_bias,
+            &self.down,
+            &self.down_bias,
+            &per_expert,
+            b * n,
+            h,
+            self.inter,
+        )?;
+        out.reshape((b, n, h))
     }
 }
 
