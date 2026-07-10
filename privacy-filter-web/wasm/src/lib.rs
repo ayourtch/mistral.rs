@@ -38,13 +38,13 @@ impl Analyzer {
     /// `on_progress(done, total)` is called as each layer is built, so a slow load shows movement.
     #[wasm_bindgen(constructor)]
     pub fn new(
-        gguf: &[u8],
+        gguf: Vec<u8>,
         tokenizer_json: &str,
         on_progress: js_sys::Function,
     ) -> Result<Analyzer, JsError> {
         // parse the tokenizer first, while memory is still low: the 27 MB json parse has a large
-        // transient working set, and doing it after the model is resident (plus the input bytes
-        // still held) can push a browser tab past its wasm-memory limit and stall.
+        // transient working set, and doing it after the model is resident can push a tab over its
+        // wasm-memory cap.
         let tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).map_err(to_js)?;
         let mut cb = |done: usize, total: usize| {
             let _ = on_progress.call2(
@@ -53,7 +53,10 @@ impl Analyzer {
                 &JsValue::from(total as u32),
             );
         };
-        let model = GgufPrivacyFilter::load(gguf, BUDGET, &Device::Cpu, &mut cb).map_err(to_js)?;
+        let model = GgufPrivacyFilter::load(&gguf, BUDGET, &Device::Cpu, &mut cb).map_err(to_js)?;
+        // the loader copied out everything it needs; free the ~759 MB input now so the final
+        // allocations don't have to grow wasm memory past a capped tab's limit (Safari)
+        drop(gguf);
         let labels: Vec<String> = model.labels().to_vec();
         let n_lab = labels.len();
         let tagset = TagSet::new(&labels);
