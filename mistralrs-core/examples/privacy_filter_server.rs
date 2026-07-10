@@ -1,8 +1,8 @@
 //! A small web UI over openai/privacy-filter: paste text, get the PII highlighted and redacted.
 //!
+//!   cargo run --release -p mistralrs-core --example privacy_filter_server -- --help
 //!   cargo run --release -p mistralrs-core --example privacy_filter_server -- \
-//!       --model <hf-snapshot-dir> [--gguf <file.gguf>] [--host 0.0.0.0] [--port 8080] \
-//!       [--token SECRET] [--max-body 1048576] [--timeout 30] [--max-conns 64]
+//!       --model <hf-snapshot-dir> [--gguf <file.gguf>]
 //!
 //! Defaults to 127.0.0.1. Pass --host to expose it, and --token to require
 //! `Authorization: Bearer SECRET`. There is still no TLS: put it behind a reverse proxy.
@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use candle_core::{DType, Device, Tensor};
+use clap::Parser;
 use tokenizers::Tokenizer;
 
 use mistralrs_core::privacy_filter::{
@@ -34,6 +35,48 @@ const MAX_TOKENS: usize = 65536;
 /// A request line plus headers never legitimately needs more than this.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINES: usize = 64;
+
+/// Read when --token is absent, so the secret need not appear in the process table.
+const TOKEN_ENV: &str = "PF_TOKEN";
+
+#[derive(Parser)]
+#[command(about = "A web UI over openai/privacy-filter", long_about = None)]
+struct Args {
+    /// Directory holding config.json, tokenizer.json, and model.safetensors
+    #[arg(short = 'm', long = "model", value_name = "HF_SNAPSHOT_DIR")]
+    model_dir: PathBuf,
+
+    /// Load weights from this GGUF file instead of model.safetensors
+    #[arg(long)]
+    gguf: Option<PathBuf>,
+
+    /// Address to bind. Anything other than loopback wants --token and a TLS proxy in front.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// Attention window, in tokens. Must exceed twice the model's halo.
+    #[arg(long, default_value_t = 3072)]
+    budget: usize,
+
+    /// Largest request body accepted, in bytes
+    #[arg(long, default_value_t = 1024 * 1024)]
+    max_body: usize,
+
+    /// Per-connection read and write timeout, in seconds
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+
+    /// Connections served concurrently before we start replying 503
+    #[arg(long, default_value_t = 64)]
+    max_conns: usize,
+
+    /// Require `Authorization: Bearer <token>`. Defaults to $PF_TOKEN, else no auth.
+    #[arg(long)]
+    token: Option<String>,
+}
 
 /// Detected spans plus the tokenizer's byte offsets, which map them back onto the input.
 type Analysis = (Vec<Span>, Vec<(usize, usize)>);
@@ -519,36 +562,14 @@ fn handle(app: &App, stream: &mut TcpStream, peer: SocketAddr) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut model_dir = None;
-    let mut gguf: Option<PathBuf> = None;
-    let mut host = "127.0.0.1".to_string();
-    let mut port = 8080u16;
-    let mut budget = 3072usize;
-    let mut max_body = 1024 * 1024usize;
-    let mut timeout = 30u64;
-    let mut max_conns = 64usize;
-    let mut token: Option<String> = std::env::var("PF_TOKEN").ok();
+    let args = Args::parse();
+    let budget = args.budget;
+    let token = args.token.or_else(|| std::env::var(TOKEN_ENV).ok());
 
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--model" | "-m" => model_dir = it.next().map(PathBuf::from),
-            "--gguf" => gguf = it.next().map(PathBuf::from),
-            "--host" => host = it.next().context("--host needs a value")?,
-            "--port" => port = it.next().context("--port needs a value")?.parse()?,
-            "--budget" => budget = it.next().context("--budget needs a value")?.parse()?,
-            "--max-body" => max_body = it.next().context("--max-body needs a value")?.parse()?,
-            "--timeout" => timeout = it.next().context("--timeout needs a value")?.parse()?,
-            "--max-conns" => max_conns = it.next().context("--max-conns needs a value")?.parse()?,
-            "--token" => token = it.next(),
-            other => bail!("unknown argument: {other}"),
-        }
-    }
-    let model_dir = model_dir.context("--model <hf-snapshot-dir> is required")?;
-
-    let cfg: Config = serde_json::from_str(&fs::read_to_string(model_dir.join("config.json"))?)?;
+    let cfg: Config =
+        serde_json::from_str(&fs::read_to_string(args.model_dir.join("config.json"))?)?;
     let tokenizer =
-        Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
+        Tokenizer::from_file(args.model_dir.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
 
     let halo = cfg.halo();
     if budget <= 2 * halo {
@@ -558,11 +579,11 @@ fn main() -> Result<()> {
 
     let device = Device::Cpu;
     let t = Instant::now();
-    let model = match &gguf {
+    let model = match &args.gguf {
         Some(p) => Backend::Gguf(GgufPrivacyFilter::load(p, budget, &device)?),
         None => Backend::Safetensors(PrivacyFilter::from_safetensors(
             &cfg,
-            &model_dir.join("model.safetensors"),
+            &args.model_dir.join("model.safetensors"),
             &device,
             budget,
         )?),
@@ -577,9 +598,9 @@ fn main() -> Result<()> {
         halo,
         core,
         limits: Limits {
-            max_body,
-            timeout: Duration::from_secs(timeout),
-            max_conns,
+            max_body: args.max_body,
+            timeout: Duration::from_secs(args.timeout),
+            max_conns: args.max_conns,
             token,
         },
     });
@@ -590,6 +611,7 @@ fn main() -> Result<()> {
         rayon::current_num_threads()
     );
 
+    let (host, port) = (args.host, args.port);
     let listener = TcpListener::bind((host.as_str(), port))?;
     eprintln!("listening on http://{host}:{port}");
     if host != "127.0.0.1" && host != "localhost" && app.limits.token.is_none() {
