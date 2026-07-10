@@ -13,7 +13,6 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
 
 use mistralrs_core::privacy_filter::{
@@ -145,9 +144,9 @@ fn main() -> Result<()> {
         Some(path) => Backend::Gguf(GgufPrivacyFilter::load(path, max_pos, &device)?),
         None => {
             let weights = args.model.join("model.safetensors");
-            let vb =
-                unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &device)? };
-            Backend::Safetensors(PrivacyFilter::new(&cfg, vb, max_pos)?)
+            Backend::Safetensors(PrivacyFilter::from_safetensors(
+                &cfg, &weights, &device, max_pos,
+            )?)
         }
     };
 

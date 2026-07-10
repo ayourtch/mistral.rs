@@ -475,6 +475,31 @@ pub struct PrivacyFilter {
 }
 
 impl PrivacyFilter {
+    /// Loads from safetensors, building the layers in parallel. The bf16 -> f32 conversion
+    /// touches ~5.6 GB and is dominated by minor faults, so doing it on one thread is slow.
+    /// `VarBuilder` is not `Sync`, so each worker mmaps the file itself; the mapping is virtual.
+    pub fn from_safetensors(
+        cfg: &Config,
+        path: &std::path::Path,
+        device: &Device,
+        max_pos: usize,
+    ) -> Result<Self> {
+        let open = || -> Result<VarBuilder<'static>> {
+            unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, device) }
+        };
+
+        let layers = (0..cfg.num_hidden_layers)
+            .into_par_iter()
+            .map(|i| {
+                let vb = open()?;
+                Layer::new(cfg, vb.pp("model").pp("layers").pp(i))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let vb = open()?;
+        Self::assemble(cfg, vb, layers, max_pos)
+    }
+
     pub fn new(cfg: &Config, vb: VarBuilder, max_pos: usize) -> Result<Self> {
         let vb_m = vb.pp("model");
 
@@ -482,6 +507,12 @@ impl PrivacyFilter {
         for i in 0..cfg.num_hidden_layers {
             layers.push(Layer::new(cfg, vb_m.pp("layers").pp(i))?);
         }
+
+        Self::assemble(cfg, vb, layers, max_pos)
+    }
+
+    fn assemble(cfg: &Config, vb: VarBuilder, layers: Vec<Layer>, max_pos: usize) -> Result<Self> {
+        let vb_m = vb.pp("model");
 
         Ok(Self {
             embed: candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb_m.pp("embed_tokens"))?,
