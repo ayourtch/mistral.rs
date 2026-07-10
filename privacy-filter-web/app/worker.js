@@ -2,12 +2,16 @@
 // weights so a reload is instant, and answers pseudonymize / restore messages.
 import init, { Analyzer, restore } from "./privacy_filter_wasm.js";
 
+const VERSION = "v8-drop-input";
+const log = (...a) => console.log("[pf]", ...a);
+log("worker start", VERSION);
+
 let analyzer = null;
 
 async function cachedBytes(url, onProgress) {
   // Cache API needs a secure context (https or localhost); over a LAN IP it is absent, so degrade.
   const cache =
-    typeof caches !== "undefined" ? await caches.open("pf-model-v1").catch(() => null) : null;
+    typeof caches !== "undefined" ? await caches.open("pf-model-v2").catch(() => null) : null;
   const hit = cache ? await cache.match(url) : null;
 
   const resp = hit || (await fetch(url));
@@ -41,15 +45,24 @@ async function cachedBytes(url, onProgress) {
 }
 
 async function load() {
+  log("init wasm...");
   await init();
+  log("wasm ready; fetching model...");
   postMessage({ type: "status", stage: "download" });
   const gguf = await cachedBytes("./model/model-q4_0.gguf", (got, total) =>
     postMessage({ type: "progress", got, total })
   );
+  log("model bytes:", gguf.length);
   const tokBytes = await cachedBytes("./model/tokenizer.json");
+  log("tokenizer bytes:", tokBytes.length);
   const tok = new TextDecoder().decode(tokBytes);
   postMessage({ type: "status", stage: "build" });
-  analyzer = new Analyzer(gguf, tok, (done, total) => postMessage({ type: "build", done, total }));
+  log("building analyzer...");
+  analyzer = new Analyzer(gguf, tok, (done, total) => {
+    log("build", done + "/" + total);
+    postMessage({ type: "build", done, total });
+  });
+  log("analyzer READY");
   postMessage({ type: "ready" });
 }
 
@@ -68,4 +81,4 @@ self.onmessage = (e) => {
   }
 };
 
-load().catch((err) => postMessage({ type: "loaderror", error: String((err && err.message) || err) }));
+load().catch((err) => { console.error("[pf] load error:", err); postMessage({ type: "loaderror", error: String((err && err.message) || err) }); });
