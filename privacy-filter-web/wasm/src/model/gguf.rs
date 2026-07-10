@@ -436,7 +436,12 @@ pub struct GgufPrivacyFilter {
 }
 
 impl GgufPrivacyFilter {
-    pub fn load(bytes: &[u8], max_pos: usize, dev: &Device) -> Result<Self> {
+    pub fn load(
+        bytes: &[u8],
+        max_pos: usize,
+        dev: &Device,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Self> {
         let mut r = Cursor::new(bytes);
         let ct = gguf_file::Content::read(&mut r)?;
 
@@ -475,6 +480,7 @@ impl GgufPrivacyFilter {
         let freq_factors = dense(&ct, &mut r, "rope_freqs.weight", dev)?;
         let rotary = Rotary::new(head_dim, base, attn_factor, &freq_factors, max_pos, dev)?;
 
+        let total = n_layer + 1;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             {
@@ -554,9 +560,10 @@ impl GgufPrivacyFilter {
                     },
                 });
             }
+            progress(i + 1, total);
         }
 
-        Ok(Self {
+        let out = Self {
             // keep the big [vocab, hidden] embedding as f16 in memory (halves its footprint on
             // mobile); only the looked-up rows are upcast to f32 in forward
             embed: dense(&ct, &mut r, "token_embd.weight", dev)?.to_dtype(DType::F16)?,
@@ -572,7 +579,9 @@ impl GgufPrivacyFilter {
             n_layer,
             labels,
             device: dev.clone(),
-        })
+        };
+        progress(total, total);
+        Ok(out)
     }
 
     pub fn device(&self) -> &Device {

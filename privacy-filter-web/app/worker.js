@@ -49,7 +49,7 @@ async function load() {
   const tokBytes = await cachedBytes("./model/tokenizer.json");
   const tok = new TextDecoder().decode(tokBytes);
   postMessage({ type: "status", stage: "build" });
-  analyzer = new Analyzer(gguf, tok);
+  analyzer = new Analyzer(gguf, tok, (done, total) => postMessage({ type: "build", done, total }));
   postMessage({ type: "ready" });
 }
 

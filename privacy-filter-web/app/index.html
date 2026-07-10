@@ -176,6 +176,12 @@ worker.onmessage = (e) => {
       $("lcount").textContent = `${mb} MB`;
     }
     $("lpct").textContent = "downloading" + dlSpeed + " - one-time, then cached";
+  } else if (m.type === "build") {
+    const pct = m.total ? Math.round((m.done / m.total) * 100) : 0;
+    $("lbarwrap").classList.remove("indet");
+    $("lbar").style.width = pct + "%";
+    $("lcount").textContent = `building ${m.done} / ${m.total}`;
+    $("lmsg").textContent = m.done >= m.total ? "Finishing up..." : "Unpacking weights, layer by layer...";
   } else if (m.type === "ready") {
     ready = true;
     $("overlay").classList.add("hidden");

@@ -35,9 +35,21 @@ pub struct Analyzer {
 #[wasm_bindgen]
 impl Analyzer {
     /// Load from the GGUF bytes and the tokenizer.json contents (both fetched by the page).
+    /// `on_progress(done, total)` is called as each layer is built, so a slow load shows movement.
     #[wasm_bindgen(constructor)]
-    pub fn new(gguf: &[u8], tokenizer_json: &str) -> Result<Analyzer, JsError> {
-        let model = GgufPrivacyFilter::load(gguf, BUDGET, &Device::Cpu).map_err(to_js)?;
+    pub fn new(
+        gguf: &[u8],
+        tokenizer_json: &str,
+        on_progress: js_sys::Function,
+    ) -> Result<Analyzer, JsError> {
+        let mut cb = |done: usize, total: usize| {
+            let _ = on_progress.call2(
+                &JsValue::NULL,
+                &JsValue::from(done as u32),
+                &JsValue::from(total as u32),
+            );
+        };
+        let model = GgufPrivacyFilter::load(gguf, BUDGET, &Device::Cpu, &mut cb).map_err(to_js)?;
         let tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).map_err(to_js)?;
         let labels: Vec<String> = model.labels().to_vec();
         let n_lab = labels.len();
