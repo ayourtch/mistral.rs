@@ -16,3 +16,7 @@ docs/node_modules/
 docs/dist/
 docs/.astro/
 out/
+
+# privacy-filter deploy bundle (generated, do not commit)
+/privacy-filter-web/dist/
+/privacy-filter-web/*.zip
